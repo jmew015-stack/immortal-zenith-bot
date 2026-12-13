@@ -1,7 +1,5 @@
 """
-Immortal Zenith Bot — исправленная версия.
-Исправлено: HP берётся от персонажа (EWM), область наград сужена,
-убран мусор с кнопок Again/Next, добавлена задержка после техник.
+Immortal Zenith Bot — исправление HP, техник, наград.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -17,18 +15,17 @@ APP_DIR = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "ImmortalZenithBot
 APP_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = APP_DIR / "loot.sqlite3"
 
-# ── Относительные области (доли от КЛИЕНТА) ──────────────────────────────────
-# Исправлено: hp_battle теперь на полоске EWM (внизу под ареной), а не на противнике
+# ── Относительные области ────────────────────────────────────────────────────
 REG = {
-    "hp_battle":  (0.20, 0.54, 0.52, 0.62),   # полоска HP EWM (персонаж)
+    "hp_battle":  (0.20, 0.54, 0.52, 0.62),
     "beasts_health": (0.02, 0.13, 0.34, 0.175),
     "focus":      (0.03, 0.38, 0.20, 0.43),
     "enemy_name": (0.35, 0.45, 0.65, 0.49),
-    "center":     (0.32, 0.34, 0.68, 0.58),   # сужено: только награды, без кнопок
+    "center":     (0.32, 0.34, 0.68, 0.55),   # ещё уже: только награды
     "list":       (0.05, 0.24, 0.95, 0.90),
 }
-TECH_Y = (0.62, 0.72)  # увеличено: захватывает и название, и статус
-TECH_X = (0.01, 0.161)
+TECH_Y = (0.62, 0.72)
+TECH_X = (0.01, 0.196)  # исправлено: шаг для 5 карточек на всю ширину
 
 def crop_rel(frame, rel):
     h, w = frame.shape[:2]
@@ -58,14 +55,14 @@ def parse_hp(line):
     a,b = line.split('/',1); c,m = parse_number(a),parse_number(b)
     return (c,m) if c>0 and m>0 else None
 
-def parse_labeled_hp(text, label):
+def parse_hp_labeled(text, label):
+    """Ищет строку с меткой (HP/Health) и дробью."""
     for ln in text.split('\n'):
         if re.search(label, ln, re.I) and '/' in ln:
             return parse_hp(ln)
     return None
 
 def tech_ok(t):
-    """Проверка доступности техники. Игнорируем заряды (X left) по просьбе пользователя."""
     if re.search(r'\bLow\b',t,re.I): return False
     if re.search(r'\bCD\s+\d+',t,re.I): return False
     return True
@@ -216,8 +213,14 @@ class Bot:
 
     def _read_hp(self,frame):
         txt=self._text(crop_rel(frame,REG["hp_battle"]))
-        # Ищем строку с "HP" и "/" — это полоска персонажа EWM
-        hp=parse_labeled_hp(txt,"HP") or parse_hp(txt)
+        # Ищем именно "HP" с "/" — отсекаем ST и EN
+        hp=parse_hp_labeled(txt,r'\bHP\b')
+        if not hp:
+            # Fallback: если не нашли HP, берём первое число с M (миллионы)
+            for ln in txt.split('\n'):
+                if 'M' in ln and '/' in ln:
+                    hp=parse_hp(ln)
+                    if hp: break
         if not hp: return
         self.hp_max=hp[1]
         if self.hp_min==0 or hp[0]<self.hp_min: self.hp_min=hp[0]
@@ -268,7 +271,7 @@ class Bot:
         self.ui.root.after(0,self.ui.show_regen,est,self.hp_max,max(0,rem))
         if rem>0: time.sleep(0.3); return
         txt=self._text(crop_rel(frame,REG["beasts_health"]))
-        hp=parse_labeled_hp(txt,"Health") or parse_hp(txt)
+        hp=parse_hp_labeled(txt,r'\bHealth\b')
         if not hp: time.sleep(1.0); return
         target=hp[1]*self.hp_target/100
         if hp[0]>=target:
@@ -319,14 +322,14 @@ class Bot:
                 for s in en:
                     if self._tech_ok(frame,s['slot']):
                         pydirectinput.press(str(s['slot']))
-                        time.sleep(0.5)  # задержка после использования
+                        time.sleep(self.interval)  # задержка = интервал из настроек
                         return
             elif self.mode=="B":
                 i=self.ui.seq%len(en); s=en[i]
                 if self._tech_ok(frame,s['slot']):
                     pydirectinput.press(str(s['slot']))
                     self.ui.seq=(i+1)%len(en)
-                    time.sleep(0.5)  # задержка после использования
+                    time.sleep(self.interval)  # задержка = интервал из настроек
                     return
         pydirectinput.press("a")
 
@@ -338,10 +341,10 @@ class Bot:
 
     def _record_loot(self,frame):
         crop=crop_rel(frame,REG["center"]); items=self._do_ocr(crop); loot=[]
-        # Фильтр мусора: кнопки, заголовки, XP
         skip_words = {"materials","mastery","victory!","again","next","return",
                       "art mastery","essence found","part manual found",
-                      "equipment","consumables","hide log","battle log","foes"}
+                      "equipment","consumables","hide log","battle log","foes",
+                      "target","channeling","stunned","now","venom bite"}
         for it in items:
             if len(it)<2: continue
             txt=str(it[1]).strip(); sc=float(it[2]) if len(it)>2 else 0.5
