@@ -1,6 +1,7 @@
 """
-Immortal Zenith Bot — финальная версия (OCR-детект, без шаблонов).
-Области заданы относительными долями по скриншотам пользователя (~1024 клиент).
+Immortal Zenith Bot — исправленная версия.
+Исправлено: HP берётся от персонажа (EWM), область наград сужена,
+убран мусор с кнопок Again/Next, добавлена задержка после техник.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -17,16 +18,17 @@ APP_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = APP_DIR / "loot.sqlite3"
 
 # ── Относительные области (доли от КЛИЕНТА) ──────────────────────────────────
+# Исправлено: hp_battle теперь на полоске EWM (внизу под ареной), а не на противнике
 REG = {
-    "hp_battle":  (0.22, 0.53, 0.52, 0.66),
+    "hp_battle":  (0.20, 0.54, 0.52, 0.62),   # полоска HP EWM (персонаж)
     "beasts_health": (0.02, 0.13, 0.34, 0.175),
     "focus":      (0.03, 0.38, 0.20, 0.43),
     "enemy_name": (0.35, 0.45, 0.65, 0.49),
-    "center":     (0.32, 0.34, 0.68, 0.69),   # модалка Victory/Defeat (из рабочей GPT-версии)
+    "center":     (0.32, 0.34, 0.68, 0.58),   # сужено: только награды, без кнопок
     "list":       (0.05, 0.24, 0.95, 0.90),
 }
-TECH_Y = (0.63, 0.68)
-TECH_X = (0.01, 0.161)  # (старт, шаг) для слотов 1..6
+TECH_Y = (0.62, 0.72)  # увеличено: захватывает и название, и статус
+TECH_X = (0.01, 0.161)
 
 def crop_rel(frame, rel):
     h, w = frame.shape[:2]
@@ -57,14 +59,16 @@ def parse_hp(line):
     return (c,m) if c>0 and m>0 else None
 
 def parse_labeled_hp(text, label):
-    """Ищет строку с меткой (HP/Health) и дробью."""
     for ln in text.split('\n'):
         if re.search(label, ln, re.I) and '/' in ln:
             return parse_hp(ln)
     return None
 
 def tech_ok(t):
-    return not (re.search(r'\bLow\b',t,re.I) or re.search(r'\bCD\s+\d+',t,re.I))
+    """Проверка доступности техники. Игнорируем заряды (X left) по просьбе пользователя."""
+    if re.search(r'\bLow\b',t,re.I): return False
+    if re.search(r'\bCD\s+\d+',t,re.I): return False
+    return True
 
 def focus_ready(t):
     u=t.strip().upper()
@@ -114,11 +118,9 @@ class Bot:
         self.last_hash=0; self.last_action=0.0; self.last_screen=0.0; self.last_hp=0.0
         self.recovery=False; self.rec_start=0.0; self.rec_dur=0.0; self.rec_hp=0.0
         self._hwnd=None; self._W=0; self._H=0
-        # настройки (синхронизируются из UI)
         self.interval=0.4; self.use_focus=True; self.mode="A"; self.slots=[]
         self.hp_crit=25; self.hp_target=90; self.hp_rate=500
         self.limit_on=False; self.limit=100
-        # сводка сессии
         self.cur=0; self.wxp=0; self.wtype="Spear"; self.ess={}; self.man=0; self.mat=0
         self.equip=0; self.cons=0
 
@@ -143,7 +145,6 @@ class Bot:
         b.hp_crit=u.hp_crit.get(); b.hp_target=u.hp_tg.get(); b.hp_rate=u.hp_rt.get()
         b.limit_on=u.limit_var.get(); b.limit=u.limit_ent.get()
 
-    # ── окно / захват ────────────────────────────────────────────────────────
     def hwnd(self):
         h=win32gui.FindWindow(None,"Immortal Zenith")
         if h: return h
@@ -191,7 +192,6 @@ class Bot:
             g=cv2.cvtColor(cv2.resize(f,(8,8)),cv2.COLOR_BGR2GRAY); return int(g.mean()*1000)
         except Exception: return 0
 
-    # ── главный цикл ─────────────────────────────────────────────────────────
     def loop(self):
         while self.running:
             if self.paused: time.sleep(0.15); continue
@@ -216,6 +216,7 @@ class Bot:
 
     def _read_hp(self,frame):
         txt=self._text(crop_rel(frame,REG["hp_battle"]))
+        # Ищем строку с "HP" и "/" — это полоска персонажа EWM
         hp=parse_labeled_hp(txt,"HP") or parse_hp(txt)
         if not hp: return
         self.hp_max=hp[1]
@@ -296,7 +297,7 @@ class Bot:
             self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Неоднозначный поиск противника — стоп")); return False
         cx,cy,_=cands[0]
         ox=int(REG["list"][0]*self._W); oy=int(REG["list"][1]*self._H)
-        self.click(self._hwnd, ox+cx, oy+cy+self._H*0.06)  # кнопка Challenge ниже имени
+        self.click(self._hwnd, ox+cx, oy+cy+self._H*0.06)
         time.sleep(1.0); return True
 
     def _scroll(self,frame):
@@ -316,11 +317,17 @@ class Bot:
         if en:
             if self.mode in ("A","C"):
                 for s in en:
-                    if self._tech_ok(frame,s['slot']): pydirectinput.press(str(s['slot'])); return
+                    if self._tech_ok(frame,s['slot']):
+                        pydirectinput.press(str(s['slot']))
+                        time.sleep(0.5)  # задержка после использования
+                        return
             elif self.mode=="B":
                 i=self.ui.seq%len(en); s=en[i]
                 if self._tech_ok(frame,s['slot']):
-                    pydirectinput.press(str(s['slot'])); self.ui.seq=(i+1)%len(en); return
+                    pydirectinput.press(str(s['slot']))
+                    self.ui.seq=(i+1)%len(en)
+                    time.sleep(0.5)  # задержка после использования
+                    return
         pydirectinput.press("a")
 
     def _tech_ok(self,frame,slot):
@@ -331,22 +338,28 @@ class Bot:
 
     def _record_loot(self,frame):
         crop=crop_rel(frame,REG["center"]); items=self._do_ocr(crop); loot=[]
+        # Фильтр мусора: кнопки, заголовки, XP
+        skip_words = {"materials","mastery","victory!","again","next","return",
+                      "art mastery","essence found","part manual found",
+                      "equipment","consumables","hide log","battle log","foes"}
         for it in items:
             if len(it)<2: continue
             txt=str(it[1]).strip(); sc=float(it[2]) if len(it)>2 else 0.5
             if not txt or is_xp(txt): continue
-            if txt.lower() in {"materials","mastery","victory!","again","next","return","art mastery","essence found","part manual found","equipment","consumables"}: continue
-            if re.search(r'\[([DCBAS]\+?)\]',txt,re.I):
-                r=re.search(r'\[([DCBAS]\+?)\]',txt,re.I).group(1).upper(); self.ess[r]=self.ess.get(r,0)+1
-            if re.search(r'\d',txt) and not re.search(r'[A-Za-z]{4,}',txt):
-                try: self.cur+=int(re.search(r'\d+',txt).group())
+            if txt.lower() in skip_words: continue
+            # Essence: ищем [B], [C], [A], [S], [S+], [SSS]
+            ess_m = re.search(r'\[([DCBAS]\+?)\]',txt,re.I)
+            if ess_m:
+                r=ess_m.group(1).upper(); self.ess[r]=self.ess.get(r,0)+1
+            # Валюта: число без букв (ромбик + 30)
+            if re.match(r'^\d+$',txt):
+                try: self.cur+=int(txt)
                 except: pass
-            if re.search(r'manual',txt,re.I): self.man+=1
-            if re.search(r'material',txt,re.I): self.mat+=1
-            if re.search(r'equipment',txt,re.I): self.equip+=1
-            if re.search(r'consumable',txt,re.I): self.cons+=1
-            m=re.search(r'([A-Za-z]+)\s*\+?\s*(\d+)\s*XP',txt,re.I)
-            if m: self.wxp+=int(m.group(2)); self.wtype=m.group(1)
+            # Материалы/Manuals/Equipment: строки с заглавными буквами и без цифр
+            if re.search(r'[A-Z][a-z]+',txt) and not re.search(r'\d',txt):
+                if re.search(r'core|fragment|ore|stone',txt,re.I): self.mat+=1
+                elif re.search(r'manual|scroll|tome',txt,re.I): self.man+=1
+                elif re.search(r'armor|weapon|blade|spear|staff|ring',txt,re.I): self.equip+=1
             if sc<0.35: txt+=" [ПРОВЕРИТЬ]"
             loot.append(txt)
         con=db(); con.execute("INSERT INTO battles(at,enemy,result,hp_min,hp_last,hp_max,loot) VALUES(?,?,?,?,?,?,?)",
