@@ -1,6 +1,5 @@
 """
-Immortal Zenith Bot — с цветовым детектором HP.
-HP ищется по красному цвету полоски, а не по координатам.
+Immortal Zenith Bot — с кэшированием области HP и приоритетом чтения.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -16,7 +15,6 @@ APP_DIR = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "ImmortalZenithBot
 APP_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = APP_DIR / "loot.sqlite3"
 
-# ── Относительные области (для всего, кроме HP) ──────────────────────────────
 REG = {
     "beasts_health": (0.02, 0.13, 0.34, 0.175),
     "focus":        (0.03, 0.38, 0.20, 0.43),
@@ -38,19 +36,18 @@ def db():
         at TEXT, enemy TEXT, result TEXT, hp_min INT, hp_last INT, hp_max INT, loot TEXT)""")
     return con
 
-# ── ЦВЕТОВОЙ ДЕТЕКТОР HP ─────────────────────────────────────────────────────
+# ── ЦВЕТОВОЙ ДЕТЕКТОР HP С КЭШИРОВАНИЕМ ──────────────────────────────────────
 def find_hp_strip(frame):
     """
     Находит полоску HP по красному цвету.
-    Возвращает (y_center, height) или None.
+    Возвращает (y1, y2, x1, x2) — область для OCR.
     """
     if frame is None: return None
     h, w = frame.shape[:2]
     
-    # Конвертируем в HSV для надёжного детекта красного
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     
-    # Красный цвет в HSV: два диапазона (красный на границах hue)
+    # Красный цвет в HSV
     lower_red1 = np.array([0, 100, 100])
     upper_red1 = np.array([10, 255, 255])
     lower_red2 = np.array([160, 100, 100])
@@ -60,10 +57,12 @@ def find_hp_strip(frame):
     mask2 = cv2.inRange(hsv, lower_red2, upper_red2)
     red_mask = cv2.bitwise_or(mask1, mask2)
     
-    # Ищем только в нижней половине кадра (там полоски персонажа)
-    search_area = red_mask[h//2:, :w//2]  # нижняя половина, левая часть
+    # Ищем в нижней половине, левой части (там полоски персонажа)
+    search_area = red_mask[h//2:, :w//2]
     
-    # Считаем красные пиксели по строкам
+    if search_area.size == 0:
+        return None
+    
     row_sums = np.sum(search_area, axis=1)
     
     if len(row_sums) == 0 or np.max(row_sums) < 50:
@@ -72,11 +71,15 @@ def find_hp_strip(frame):
     # Находим строку с максимумом красных
     best_row = np.argmax(row_sums) + h//2
     
-    # Берём область ±20 пикселей вокруг
+    # Область ±20 пикселей по Y
     y1 = max(0, best_row - 20)
     y2 = min(h, best_row + 20)
     
-    return (y1, y2)
+    # По X: от начала кадра до правой части (чтобы захватить все цифры)
+    x1 = 0
+    x2 = min(w, int(w * 0.5))  # левая половина кадра
+    
+    return (y1, y2, x1, x2)
 
 # ── Парсеры ───────────────────────────────────────────────────────────────────
 def parse_number(t):
@@ -119,7 +122,6 @@ def names_match(s,f):
 def is_xp(t):
     return bool(re.search(r'\b(xp|exp|experience|mastery)\b|опыт', t, re.I))
 
-# ── Tooltip / Indicator ───────────────────────────────────────────────────────
 class Tooltip:
     def __init__(self,w,text):
         self.w=w; self.text=text; self.top=None
@@ -159,9 +161,14 @@ class Bot:
         self.limit_on=False; self.limit=100
         self.cur=0; self.wxp=0; self.wtype="Spear"; self.ess={}; self.man=0; self.mat=0
         self.equip=0; self.cons=0
+        # Кэш области HP
+        self.hp_region_cache = None  # (y1, y2, x1, x2)
+        self.hp_read_first = False  # флаг: HP прочитан хотя бы раз
 
     def start(self):
         self._sync()
+        self.hp_region_cache = None  # сброс кэша при старте
+        self.hp_read_first = False
         if self.running: self.paused=False; self.ui.status.set("Работает"); return
         self.running=True; self.paused=False
         self.thread=threading.Thread(target=self.loop,daemon=True); self.thread.start()
@@ -245,26 +252,34 @@ class Bot:
                 self.last_screen=now
                 if self._handle_results(frame): continue
             if self.recovery: self._recovery_step(frame); continue
-            if now-self.last_hp>1.2: self.last_hp=now; self._read_hp(frame)
+            # ПРИОРИТЕТ: сначала читаем HP (без задержки при первом вызове)
+            if not self.hp_read_first or now-self.last_hp>1.2:
+                self.last_hp=now; self._read_hp(frame)
             if now-self.last_action>=self.interval:
                 self._act(frame); self.last_action=now; self.last_hash=0
             time.sleep(0.01)
 
     def _read_hp(self,frame):
-        # ЦВЕТОВОЙ ДЕТЕКТОР: ищем красную полоску HP
-        hp_region = find_hp_strip(frame)
-        if not hp_region:
-            return
+        # Если кэш есть — используем его
+        if self.hp_region_cache:
+            y1, y2, x1, x2 = self.hp_region_cache
+            hp_crop = frame[y1:y2, x1:x2]
+        else:
+            # Первый раз: ищем по красному цвету
+            hp_region = find_hp_strip(frame)
+            if not hp_region:
+                return
+            y1, y2, x1, x2 = hp_region
+            # Расширяем вправо на 200px для захвата всех цифр
+            x2 = min(self._W, x2 + 200)
+            # Сохраняем в кэш
+            self.hp_region_cache = (y1, y2, x1, x2)
         
-        y1, y2 = hp_region
-        # Берём область полоски (вся ширина, но только высота полоски)
-        hp_crop = frame[y1:y2, :]
         txt = self._text(hp_crop)
         
         # Парсим HP
         hp = parse_hp_labeled(txt, r'\bHP\b')
         if not hp:
-            # Fallback: ищем строку с M и /
             for ln in txt.split('\n'):
                 if 'M' in ln and '/' in ln:
                     hp = parse_hp(ln)
@@ -272,6 +287,7 @@ class Bot:
         
         if not hp: return
         
+        self.hp_read_first = True
         self.hp_max = hp[1]
         if self.hp_min == 0 or hp[0] < self.hp_min: self.hp_min = hp[0]
         self.hp_last = hp[0]
