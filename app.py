@@ -1,5 +1,6 @@
 """
-Immortal Zenith Bot — точные координаты по скриншотам.
+Immortal Zenith Bot — с цветовым детектором HP.
+HP ищется по красному цвету полоски, а не по координатам.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -15,17 +16,16 @@ APP_DIR = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "ImmortalZenithBot
 APP_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = APP_DIR / "loot.sqlite3"
 
-# ── Точные относительные области (по скриншотам 960×1080) ───────────────────
+# ── Относительные области (для всего, кроме HP) ──────────────────────────────
 REG = {
-    "hp_battle":  (0.22, 0.53, 0.46, 0.57),   # полоска HP EWM (красная)
     "beasts_health": (0.02, 0.13, 0.34, 0.175),
-    "focus":      (0.03, 0.38, 0.20, 0.43),
-    "enemy_name": (0.35, 0.45, 0.65, 0.49),
-    "center":     (0.30, 0.30, 0.70, 0.55),   # область наград
-    "list":       (0.05, 0.20, 0.95, 0.90),
+    "focus":        (0.03, 0.38, 0.20, 0.43),
+    "enemy_name":   (0.35, 0.45, 0.65, 0.49),
+    "center":       (0.30, 0.30, 0.70, 0.55),
+    "list":         (0.05, 0.20, 0.95, 0.90),
 }
 TECH_Y = (0.62, 0.72)
-TECH_X = (0.05, 0.18)  # шаг для 5 карточек
+TECH_X = (0.05, 0.18)
 
 def crop_rel(frame, rel):
     h, w = frame.shape[:2]
@@ -38,6 +38,47 @@ def db():
         at TEXT, enemy TEXT, result TEXT, hp_min INT, hp_last INT, hp_max INT, loot TEXT)""")
     return con
 
+# ── ЦВЕТОВОЙ ДЕТЕКТОР HP ─────────────────────────────────────────────────────
+def find_hp_strip(frame):
+    """
+    Находит полоску HP по красному цвету.
+    Возвращает (y_center, height) или None.
+    """
+    if frame is None: return None
+    h, w = frame.shape[:2]
+    
+    # Конвертируем в HSV для надёжного детекта красного
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    
+    # Красный цвет в HSV: два диапазона (красный на границах hue)
+    lower_red1 = np.array([0, 100, 100])
+    upper_red1 = np.array([10, 255, 255])
+    lower_red2 = np.array([160, 100, 100])
+    upper_red2 = np.array([180, 255, 255])
+    
+    mask1 = cv2.inRange(hsv, lower_red1, upper_red1)
+    mask2 = cv2.inRange(hsv, lower_red2, upper_red2)
+    red_mask = cv2.bitwise_or(mask1, mask2)
+    
+    # Ищем только в нижней половине кадра (там полоски персонажа)
+    search_area = red_mask[h//2:, :w//2]  # нижняя половина, левая часть
+    
+    # Считаем красные пиксели по строкам
+    row_sums = np.sum(search_area, axis=1)
+    
+    if len(row_sums) == 0 or np.max(row_sums) < 50:
+        return None
+    
+    # Находим строку с максимумом красных
+    best_row = np.argmax(row_sums) + h//2
+    
+    # Берём область ±20 пикселей вокруг
+    y1 = max(0, best_row - 20)
+    y2 = min(h, best_row + 20)
+    
+    return (y1, y2)
+
+# ── Парсеры ───────────────────────────────────────────────────────────────────
 def parse_number(t):
     m = re.search(r'([0-9]+[.,]?[0-9]*)\s*([KkMm])?', t)
     if not m: return 0.0
@@ -78,6 +119,7 @@ def names_match(s,f):
 def is_xp(t):
     return bool(re.search(r'\b(xp|exp|experience|mastery)\b|опыт', t, re.I))
 
+# ── Tooltip / Indicator ───────────────────────────────────────────────────────
 class Tooltip:
     def __init__(self,w,text):
         self.w=w; self.text=text; self.top=None
@@ -101,6 +143,7 @@ class Indicator(tk.Label):
     def pack2(self,side="left",padx=4):
         self.pack(side=side,padx=(padx,0)); self.lab.pack(side=side,padx=(2,padx))
 
+# ── Bot ───────────────────────────────────────────────────────────────────────
 class Bot:
     def __init__(self,ui):
         self.ui=ui; self.engine=RapidOCR()
@@ -208,22 +251,36 @@ class Bot:
             time.sleep(0.01)
 
     def _read_hp(self,frame):
-        txt=self._text(crop_rel(frame,REG["hp_battle"]))
-        hp=parse_hp_labeled(txt,r'\bHP\b')
+        # ЦВЕТОВОЙ ДЕТЕКТОР: ищем красную полоску HP
+        hp_region = find_hp_strip(frame)
+        if not hp_region:
+            return
+        
+        y1, y2 = hp_region
+        # Берём область полоски (вся ширина, но только высота полоски)
+        hp_crop = frame[y1:y2, :]
+        txt = self._text(hp_crop)
+        
+        # Парсим HP
+        hp = parse_hp_labeled(txt, r'\bHP\b')
         if not hp:
+            # Fallback: ищем строку с M и /
             for ln in txt.split('\n'):
                 if 'M' in ln and '/' in ln:
-                    hp=parse_hp(ln)
+                    hp = parse_hp(ln)
                     if hp: break
+        
         if not hp: return
-        self.hp_max=hp[1]
-        if self.hp_min==0 or hp[0]<self.hp_min: self.hp_min=hp[0]
-        self.hp_last=hp[0]
-        pct=hp[0]/hp[1]*100 if hp[1] else 0
-        self.ui.root.after(0,self.ui.show_hp,hp[0],hp[1],pct)
-        if pct<=self.hp_crit and not self.critical:
-            self.critical=True
-            self.ui.root.after(0,lambda:self.ui.feed_add("Критический HP зафиксирован"))
+        
+        self.hp_max = hp[1]
+        if self.hp_min == 0 or hp[0] < self.hp_min: self.hp_min = hp[0]
+        self.hp_last = hp[0]
+        pct = hp[0]/hp[1]*100 if hp[1] else 0
+        self.ui.root.after(0, self.ui.show_hp, hp[0], hp[1], pct)
+        
+        if pct <= self.hp_crit and not self.critical:
+            self.critical = True
+            self.ui.root.after(0, lambda: self.ui.feed_add("Критический HP зафиксирован"))
 
     def _handle_results(self,frame):
         crop=crop_rel(frame,REG["center"]); txt=self._text(crop)
@@ -361,6 +418,7 @@ class Bot:
         con.commit(); con.close()
         self.ui.root.after(0,self.ui.refresh_loot); self.ui.root.after(0,self.ui.update_summary)
 
+# ── UI ────────────────────────────────────────────────────────────────────────
 class App:
     def __init__(self,root):
         self.root=root; root.title("Immortal Zenith Bot"); root.geometry("1160x760"); root.minsize(1000,680)
