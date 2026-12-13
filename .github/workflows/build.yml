@@ -1,0 +1,40 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+
+    - name: Build EXE
+      run: |
+        pyinstaller --noconfirm --onefile --windowed `
+          --name "ImmortalZenithBot" `
+          --hidden-import "rapidocr_onnxruntime" `
+          --hidden-import "onnxruntime" `
+          --hidden-import "cv2" `
+          --hidden-import "mss" `
+          --hidden-import "PIL" `
+          --collect-all "rapidocr_onnxruntime" `
+          app.py
+
+    - name: Upload EXE
+      uses: actions/upload-artifact@v4
+      with:
+        name: ImmortalZenithBot-Windows
+        path: dist/ImmortalZenithBot.exe
