@@ -406,7 +406,7 @@ class App:
         inf=ttk.Frame(L); inf.pack(fill="x",pady=4)
         ttk.Label(inf,text="Интервал (мс):").pack(side="left")
         ttk.Spinbox(inf,from_=50,to=5000,textvariable=self.interval,width=8,command=self.bot._sync).pack(side="left",padx=6)
-        ttk.Label(inf,text="дефолт 400",fg="#6c7086",bg="#1e1e2e").pack(side="left")
+        tk.Label(inf,text="дефолт 400",fg="#6c7086",bg="#1e1e2e").pack(side="left")
 
         sf=ttk.LabelFrame(L,text="Сводка сессии",padding=6); sf.pack(fill="x",pady=4)
         self.sum={}
