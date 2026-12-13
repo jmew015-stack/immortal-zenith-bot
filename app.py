@@ -1,5 +1,5 @@
 """
-Immortal Zenith Bot — исправление HP, техник, наград.
+Immortal Zenith Bot — точные координаты по скриншотам.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -15,17 +15,17 @@ APP_DIR = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "ImmortalZenithBot
 APP_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = APP_DIR / "loot.sqlite3"
 
-# ── Относительные области ────────────────────────────────────────────────────
+# ── Точные относительные области (по скриншотам 960×1080) ───────────────────
 REG = {
-    "hp_battle":  (0.20, 0.54, 0.52, 0.62),
+    "hp_battle":  (0.22, 0.53, 0.46, 0.57),   # полоска HP EWM (красная)
     "beasts_health": (0.02, 0.13, 0.34, 0.175),
     "focus":      (0.03, 0.38, 0.20, 0.43),
     "enemy_name": (0.35, 0.45, 0.65, 0.49),
-    "center":     (0.32, 0.34, 0.68, 0.55),   # ещё уже: только награды
-    "list":       (0.05, 0.24, 0.95, 0.90),
+    "center":     (0.30, 0.30, 0.70, 0.55),   # область наград
+    "list":       (0.05, 0.20, 0.95, 0.90),
 }
 TECH_Y = (0.62, 0.72)
-TECH_X = (0.01, 0.196)  # исправлено: шаг для 5 карточек на всю ширину
+TECH_X = (0.05, 0.18)  # шаг для 5 карточек
 
 def crop_rel(frame, rel):
     h, w = frame.shape[:2]
@@ -38,7 +38,6 @@ def db():
         at TEXT, enemy TEXT, result TEXT, hp_min INT, hp_last INT, hp_max INT, loot TEXT)""")
     return con
 
-# ── Парсеры ───────────────────────────────────────────────────────────────────
 def parse_number(t):
     m = re.search(r'([0-9]+[.,]?[0-9]*)\s*([KkMm])?', t)
     if not m: return 0.0
@@ -56,7 +55,6 @@ def parse_hp(line):
     return (c,m) if c>0 and m>0 else None
 
 def parse_hp_labeled(text, label):
-    """Ищет строку с меткой (HP/Health) и дробью."""
     for ln in text.split('\n'):
         if re.search(label, ln, re.I) and '/' in ln:
             return parse_hp(ln)
@@ -80,7 +78,6 @@ def names_match(s,f):
 def is_xp(t):
     return bool(re.search(r'\b(xp|exp|experience|mastery)\b|опыт', t, re.I))
 
-# ── Tooltip / Indicator ───────────────────────────────────────────────────────
 class Tooltip:
     def __init__(self,w,text):
         self.w=w; self.text=text; self.top=None
@@ -104,7 +101,6 @@ class Indicator(tk.Label):
     def pack2(self,side="left",padx=4):
         self.pack(side=side,padx=(padx,0)); self.lab.pack(side=side,padx=(2,padx))
 
-# ── Bot ───────────────────────────────────────────────────────────────────────
 class Bot:
     def __init__(self,ui):
         self.ui=ui; self.engine=RapidOCR()
@@ -213,10 +209,8 @@ class Bot:
 
     def _read_hp(self,frame):
         txt=self._text(crop_rel(frame,REG["hp_battle"]))
-        # Ищем именно "HP" с "/" — отсекаем ST и EN
         hp=parse_hp_labeled(txt,r'\bHP\b')
         if not hp:
-            # Fallback: если не нашли HP, берём первое число с M (миллионы)
             for ln in txt.split('\n'):
                 if 'M' in ln and '/' in ln:
                     hp=parse_hp(ln)
@@ -322,14 +316,14 @@ class Bot:
                 for s in en:
                     if self._tech_ok(frame,s['slot']):
                         pydirectinput.press(str(s['slot']))
-                        time.sleep(self.interval)  # задержка = интервал из настроек
+                        time.sleep(self.interval)
                         return
             elif self.mode=="B":
                 i=self.ui.seq%len(en); s=en[i]
                 if self._tech_ok(frame,s['slot']):
                     pydirectinput.press(str(s['slot']))
                     self.ui.seq=(i+1)%len(en)
-                    time.sleep(self.interval)  # задержка = интервал из настроек
+                    time.sleep(self.interval)
                     return
         pydirectinput.press("a")
 
@@ -350,15 +344,12 @@ class Bot:
             txt=str(it[1]).strip(); sc=float(it[2]) if len(it)>2 else 0.5
             if not txt or is_xp(txt): continue
             if txt.lower() in skip_words: continue
-            # Essence: ищем [B], [C], [A], [S], [S+], [SSS]
             ess_m = re.search(r'\[([DCBAS]\+?)\]',txt,re.I)
             if ess_m:
                 r=ess_m.group(1).upper(); self.ess[r]=self.ess.get(r,0)+1
-            # Валюта: число без букв (ромбик + 30)
             if re.match(r'^\d+$',txt):
                 try: self.cur+=int(txt)
                 except: pass
-            # Материалы/Manuals/Equipment: строки с заглавными буквами и без цифр
             if re.search(r'[A-Z][a-z]+',txt) and not re.search(r'\d',txt):
                 if re.search(r'core|fragment|ore|stone',txt,re.I): self.mat+=1
                 elif re.search(r'manual|scroll|tome',txt,re.I): self.man+=1
@@ -370,7 +361,6 @@ class Bot:
         con.commit(); con.close()
         self.ui.root.after(0,self.ui.refresh_loot); self.ui.root.after(0,self.ui.update_summary)
 
-# ── UI ────────────────────────────────────────────────────────────────────────
 class App:
     def __init__(self,root):
         self.root=root; root.title("Immortal Zenith Bot"); root.geometry("1160x760"); root.minsize(1000,680)
