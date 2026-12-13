@@ -1,0 +1,8 @@
+opencv-python>=4.8.0
+Pillow>=10.0.0
+mss>=9.0.0
+pygetwindow>=0.0.9
+pydirectinput>=1.0.4
+rapidocr-onnxruntime>=1.3.0
+pywin32>=306
+pyinstaller>=6.0.0
