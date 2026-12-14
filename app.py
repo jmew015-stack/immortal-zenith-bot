@@ -1,5 +1,5 @@
 """
-Immortal Zenith Bot — исправление техник, кнопок и счётчиков.
+Immortal Zenith Bot — OCR для поиска кнопок Again/Return.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -21,7 +21,6 @@ REG = {
     "enemy_name":   (0.35, 0.45, 0.65, 0.49),
     "list":         (0.05, 0.20, 0.95, 0.90),
 }
-# ИСПРАВЛЕНО: область техник расширена
 TECH_Y = (0.60, 0.75)
 TECH_X = (0.02, 0.196)
 
@@ -38,68 +37,71 @@ def db():
 
 # ── Цветовые детекторы ────────────────────────────────────────────────────────
 def find_hp_strip(frame):
+    """Находит красную полоску HP только в нижней части экрана."""
     if frame is None: return None
     h, w = frame.shape[:2]
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     mask = cv2.bitwise_or(cv2.inRange(hsv, np.array([0,100,100]), np.array([10,255,255])),
                           cv2.inRange(hsv, np.array([160,100,100]), np.array([180,255,255])))
-    search = mask[h//2:, :w//2]
+    # Ищем только в нижней трети, левая половина
+    search = mask[int(h*0.6):, :w//2]
     if search.size == 0: return None
     row_sums = np.sum(search, axis=1)
     if np.max(row_sums) < 50: return None
-    best_row = int(np.argmax(row_sums)) + h//2
+    best_row = int(np.argmax(row_sums)) + int(h*0.6)
     y1 = max(0, best_row - 25); y2 = min(h, best_row + 25)
     return (y1, y2, 0, min(w, int(w*0.55)))
 
 def find_victory_modal(frame):
+    """Ищет бирюзовый заголовок VICTORY! только в центре-верх экрана."""
     if frame is None: return None
     h, w = frame.shape[:2]
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, np.array([80, 100, 50]), np.array([100, 255, 255]))
-    search = mask[:h//2, :]
+    # Ищем только в центре-верх (где модалка Victory)
+    search = mask[int(h*0.2):int(h*0.5), int(w*0.3):int(w*0.7)]
     if search.size == 0: return None
     row_sums = np.sum(search, axis=1)
     if np.max(row_sums) < 30: return None
     top_rows = np.where(row_sums > 30)[0]
     if len(top_rows) == 0: return None
-    y1 = max(0, top_rows[0] - 20)
-    y2 = min(h, top_rows[-1] + 100)
-    col_sums = np.sum(search[y1:y2, :], axis=0)
+    y1 = max(0, top_rows[0] + int(h*0.2) - 20)
+    y2 = min(h, top_rows[-1] + int(h*0.2) + 100)
+    col_sums = np.sum(search[y1-int(h*0.2):y2-int(h*0.2), :], axis=0)
     cols = np.where(col_sums > 10)[0]
     if len(cols) == 0: return None
-    x1 = max(0, cols[0] - 50)
-    x2 = min(w, cols[-1] + 50)
+    x1 = max(0, cols[0] + int(w*0.3) - 50)
+    x2 = min(w, cols[-1] + int(w*0.3) + 50)
     return (y1, y2, x1, x2)
 
-def find_buttons_in_modal(frame, modal):
-    """Ищет кнопки только в нижней трети модалки."""
+def find_buttons_by_ocr(frame, modal):
+    """Ищет кнопки Again/Return через OCR в нижней части модалки."""
     if not modal: return []
     y1, y2, x1, x2 = modal
-    crop = frame[y1:y2, x1:x2]
-    h, w = crop.shape[:2]
-    if h == 0 or w == 0: return []
+    # Берём нижнюю треть модалки
+    btn_y1 = y1 + int((y2-y1) * 0.65)
+    btn_y2 = y2
+    btn_crop = frame[btn_y1:btn_y2, x1:x2]
     
-    # Ищем только в нижней трети модалки (где кнопки)
-    search_y1 = int(h * 0.6)
-    search_crop = crop[search_y1:, :]
-    
-    hsv = cv2.cvtColor(search_crop, cv2.COLOR_BGR2HSV)
-    green_mask = cv2.inRange(hsv, np.array([40, 100, 50]), np.array([85, 255, 255]))
-    dark_mask = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, 50]))
+    items = []
+    try:
+        res, _ = RapidOCR()(btn_crop)
+        items = res or []
+    except:
+        return []
     
     buttons = []
-    
-    contours_g, _ = cv2.findContours(green_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for cnt in contours_g:
-        x, y, w, h = cv2.boundingRect(cnt)
-        if w > 30 and h > 20 and h < 100:
-            buttons.append((x+x1, y+y1+search_y1, w, h, 'green'))
-    
-    contours_d, _ = cv2.findContours(dark_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for cnt in contours_d:
-        x, y, w, h = cv2.boundingRect(cnt)
-        if w > 30 and h > 20 and h < 100:
-            buttons.append((x+x1, y+y1+search_y1, w, h, 'dark'))
+    for it in items:
+        if len(it) < 2: continue
+        text = str(it[1]).strip().lower()
+        box = it[0]
+        cx = sum(p[0] for p in box) / 4
+        cy = sum(p[1] for p in box) / 4
+        
+        if 'again' in text:
+            buttons.append(('again', cx + x1, cy + btn_y1))
+        elif 'return' in text:
+            buttons.append(('return', cx + x1, cy + btn_y1))
     
     return buttons
 
@@ -284,9 +286,15 @@ class Bot:
             self.ui.ind_act.state("ok" if ch!=self.last_hash else "bad"); self.last_hash=ch
             now=time.time()
 
+            # Проверяем экран Victory с попытками (3 раза)
             if now-self.last_screen>0.6:
                 self.last_screen=now
-                if self._handle_results(frame): continue
+                for attempt in range(3):
+                    if self._handle_results(frame):
+                        break
+                    if attempt < 2:
+                        time.sleep(0.2)
+                        frame = self.capture(h)
 
             if self.recovery: self._recovery_step(frame); continue
 
@@ -373,6 +381,7 @@ class Bot:
             self.log("ПОРАЖЕНИЕ")
             self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Поражение")); return True
         
+        # Victory найден — увеличиваем счётчик
         if not self.seen_victory and time.time()-self.last_victory>2:
             self.seen_victory=True; self.last_victory=time.time(); self.victory_stuck=time.time()
             self.wins+=1; self.ui.root.after(0,self.ui.update_wins,self.wins)
@@ -383,27 +392,19 @@ class Bot:
             self.log(f"Лимит {self.limit} достигнут")
             self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Лимит")); return True
         
-        buttons = find_buttons_in_modal(frame, modal)
-        self.log(f"Найдено кнопок: {len(buttons)}")
-        
-        # Сортируем по X
-        green_buttons = sorted([(bx, by, bw, bh) for bx, by, bw, bh, t in buttons if t == 'green'], key=lambda b: b[0])
-        dark_buttons = sorted([(bx, by, bw, bh) for bx, by, bw, bh, t in buttons if t == 'dark'], key=lambda b: b[0])
+        # Ищем кнопки через OCR
+        buttons = find_buttons_by_ocr(frame, modal)
+        self.log(f"Найдено кнопок через OCR: {len(buttons)}")
         
         again_btn = None
         return_btn = None
         
-        # Again — самая левая зелёная
-        if green_buttons:
-            bx, by, bw, bh = green_buttons[0]
-            again_btn = (bx+bw//2, by+bh//2)
-            self.log(f"Again: ({bx},{by}) размер {bw}x{bh}")
-        
-        # Return — самая правая тёмная
-        if dark_buttons:
-            bx, by, bw, bh = dark_buttons[-1]
-            return_btn = (bx+bw//2, by+bh//2)
-            self.log(f"Return: ({bx},{by}) размер {bw}x{bh}")
+        for btn_type, cx, cy in buttons:
+            self.log(f"Кнопка {btn_type}: ({cx:.0f},{cy:.0f})")
+            if btn_type == 'again':
+                again_btn = (cx, cy)
+            elif btn_type == 'return':
+                return_btn = (cx, cy)
         
         if not self.critical and again_btn:
             self.log(f"Клик Again на {again_btn}")
