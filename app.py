@@ -1,5 +1,5 @@
 """
-Immortal Zenith Bot — исправление OCR техник и кнопок.
+Immortal Zenith Bot — исправление техник, кнопок и счётчиков.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -21,9 +21,9 @@ REG = {
     "enemy_name":   (0.35, 0.45, 0.65, 0.49),
     "list":         (0.05, 0.20, 0.95, 0.90),
 }
-# УВЕЛИЧЕНА область техник вниз — захватывает статус
-TECH_Y = (0.62, 0.78)
-TECH_X = (0.05, 0.18)
+# ИСПРАВЛЕНО: область техник расширена
+TECH_Y = (0.60, 0.75)
+TECH_X = (0.02, 0.196)
 
 def crop_rel(frame, rel):
     h, w = frame.shape[:2]
@@ -52,7 +52,6 @@ def find_hp_strip(frame):
     return (y1, y2, 0, min(w, int(w*0.55)))
 
 def find_victory_modal(frame):
-    """Ищет бирюзовый заголовок VICTORY! или DEFEAT."""
     if frame is None: return None
     h, w = frame.shape[:2]
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -73,14 +72,18 @@ def find_victory_modal(frame):
     return (y1, y2, x1, x2)
 
 def find_buttons_in_modal(frame, modal):
-    """Ищет кнопки в модалке. Возвращает список (x, y, w, h, color_type)."""
+    """Ищет кнопки только в нижней трети модалки."""
     if not modal: return []
     y1, y2, x1, x2 = modal
     crop = frame[y1:y2, x1:x2]
     h, w = crop.shape[:2]
     if h == 0 or w == 0: return []
     
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    # Ищем только в нижней трети модалки (где кнопки)
+    search_y1 = int(h * 0.6)
+    search_crop = crop[search_y1:, :]
+    
+    hsv = cv2.cvtColor(search_crop, cv2.COLOR_BGR2HSV)
     green_mask = cv2.inRange(hsv, np.array([40, 100, 50]), np.array([85, 255, 255]))
     dark_mask = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, 50]))
     
@@ -90,13 +93,13 @@ def find_buttons_in_modal(frame, modal):
     for cnt in contours_g:
         x, y, w, h = cv2.boundingRect(cnt)
         if w > 30 and h > 20 and h < 100:
-            buttons.append((x+x1, y+y1, w, h, 'green'))
+            buttons.append((x+x1, y+y1+search_y1, w, h, 'green'))
     
     contours_d, _ = cv2.findContours(dark_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for cnt in contours_d:
         x, y, w, h = cv2.boundingRect(cnt)
         if w > 30 and h > 20 and h < 100:
-            buttons.append((x+x1, y+y1, w, h, 'dark'))
+            buttons.append((x+x1, y+y1+search_y1, w, h, 'dark'))
     
     return buttons
 
@@ -358,12 +361,10 @@ class Bot:
         modal_crop = frame[y1:y2, x1:x2]
         txt = self._text(modal_crop)
         
-        # Проверяем, что это действительно Victory или Defeat
         is_victory = re.search(r'Victory', txt, re.I)
         is_defeat = re.search(r'Defeat|You Died', txt, re.I)
         
         if not is_victory and not is_defeat:
-            # Ложное срабатывание — не модалка результатов
             return False
         
         self.log(f"Модалка результатов: y={y1}-{y2}, x={x1}-{x2}")
@@ -372,7 +373,6 @@ class Bot:
             self.log("ПОРАЖЕНИЕ")
             self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Поражение")); return True
         
-        # Victory
         if not self.seen_victory and time.time()-self.last_victory>2:
             self.seen_victory=True; self.last_victory=time.time(); self.victory_stuck=time.time()
             self.wins+=1; self.ui.root.after(0,self.ui.update_wins,self.wins)
@@ -386,23 +386,24 @@ class Bot:
         buttons = find_buttons_in_modal(frame, modal)
         self.log(f"Найдено кнопок: {len(buttons)}")
         
+        # Сортируем по X
+        green_buttons = sorted([(bx, by, bw, bh) for bx, by, bw, bh, t in buttons if t == 'green'], key=lambda b: b[0])
+        dark_buttons = sorted([(bx, by, bw, bh) for bx, by, bw, bh, t in buttons if t == 'dark'], key=lambda b: b[0])
+        
         again_btn = None
         return_btn = None
         
-        for bx, by, bw, bh, btype in buttons:
-            # OCR только центра кнопки (не всей области)
-            center_y = by + bh//2
-            center_x = bx + bw//2
-            # Берём небольшую область вокруг центра кнопки
-            btn_crop = frame[max(0,center_y-15):min(self._H,center_y+15), 
-                            max(0,center_x-30):min(self._W,center_x+30)]
-            btn_txt = self._text(btn_crop).strip().lower()
-            self.log(f"Кнопка ({bx},{by}) {btype}: '{btn_txt}'")
-            
-            if 'again' in btn_txt and btype == 'green':
-                again_btn = (bx+bw//2, by+bh//2)
-            elif 'return' in btn_txt:
-                return_btn = (bx+bw//2, by+bh//2)
+        # Again — самая левая зелёная
+        if green_buttons:
+            bx, by, bw, bh = green_buttons[0]
+            again_btn = (bx+bw//2, by+bh//2)
+            self.log(f"Again: ({bx},{by}) размер {bw}x{bh}")
+        
+        # Return — самая правая тёмная
+        if dark_buttons:
+            bx, by, bw, bh = dark_buttons[-1]
+            return_btn = (bx+bw//2, by+bh//2)
+            self.log(f"Return: ({bx},{by}) размер {bw}x{bh}")
         
         if not self.critical and again_btn:
             self.log(f"Клик Again на {again_btn}")
@@ -561,7 +562,7 @@ class Bot:
         con=db(); con.execute("INSERT INTO battles(at,enemy,result,hp_min,hp_last,hp_max,loot) VALUES(?,?,?,?,?,?,?)",
             (datetime.now().isoformat(),self.saved_enemy or "?","victory",int(self.hp_min),int(self.hp_last),int(self.hp_max),"\n".join(loot)))
         con.commit(); con.close()
-        self.ui.root.after(0,self.ui.refresh_loot); self.ui.root.after(0,self.ui.update_summary)
+        self.ui.root.after(0,self.ui.update_summary)
 
 # ── UI ────────────────────────────────────────────────────────────────────────
 class App:
@@ -570,7 +571,7 @@ class App:
         root.configure(bg="#1e1e2e")
         self.status=tk.StringVar(value="Остановлен"); self.interval=tk.IntVar(value=400)
         self.wins=tk.IntVar(value=0); self.seq=0
-        self.bot=Bot(self); self._build(); self.refresh_loot()
+        self.bot=Bot(self); self._build()
         root.protocol("WM_DELETE_WINDOW",self.close)
 
     def _build(self):
@@ -674,8 +675,6 @@ class App:
         self.sum["e"].configure(text="Essence: "+"  ".join(f"{k}×{v}" for k,v in b.ess.items()) if b.ess else "Essence: —")
         self.sum["m"].configure(text=f"Manuals {b.man}"); self.sum["ma"].configure(text=f"Materials {b.mat}")
         self.sum["eq"].configure(text=f"Equipment {b.equip}"); self.sum["co"].configure(text=f"Consumables {b.cons}")
-    def refresh_loot(self):
-        pass
     def feed_add(self,t):
         self.feed.configure(state="normal")
         self.feed.insert("end",f"⚔ {datetime.now().strftime('%H:%M:%S')}  {t}\n")
