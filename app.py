@@ -1,6 +1,5 @@
 """
-Immortal Zenith Bot — детект Victory и кнопок по цвету.
-Исправлен парсер HP, добавлен цветовой детект экрана победы.
+Immortal Zenith Bot — исправление OCR техник и кнопок.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -22,7 +21,8 @@ REG = {
     "enemy_name":   (0.35, 0.45, 0.65, 0.49),
     "list":         (0.05, 0.20, 0.95, 0.90),
 }
-TECH_Y = (0.62, 0.72)
+# УВЕЛИЧЕНА область техник вниз — захватывает статус
+TECH_Y = (0.62, 0.78)
 TECH_X = (0.05, 0.18)
 
 def crop_rel(frame, rel):
@@ -38,7 +38,6 @@ def db():
 
 # ── Цветовые детекторы ────────────────────────────────────────────────────────
 def find_hp_strip(frame):
-    """Находит красную полоску HP."""
     if frame is None: return None
     h, w = frame.shape[:2]
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -53,26 +52,19 @@ def find_hp_strip(frame):
     return (y1, y2, 0, min(w, int(w*0.55)))
 
 def find_victory_modal(frame):
-    """
-    Ищет бирюзовый заголовок VICTORY!
-    Возвращает (y1, y2, x1, x2) области модалки или None.
-    """
+    """Ищет бирюзовый заголовок VICTORY! или DEFEAT."""
     if frame is None: return None
     h, w = frame.shape[:2]
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    # Бирюзовый/teal: H=80-100, S=100+, V=50+
     mask = cv2.inRange(hsv, np.array([80, 100, 50]), np.array([100, 255, 255]))
-    # Ищем в верхней половине (модалка обычно по центру-верх)
     search = mask[:h//2, :]
     if search.size == 0: return None
     row_sums = np.sum(search, axis=1)
     if np.max(row_sums) < 30: return None
-    # Находим верхнюю границу модалки
     top_rows = np.where(row_sums > 30)[0]
     if len(top_rows) == 0: return None
     y1 = max(0, top_rows[0] - 20)
-    y2 = min(h, top_rows[-1] + 100)  # модалка продолжается вниз
-    # По X: ищем где есть бирюзовые пиксели
+    y2 = min(h, top_rows[-1] + 100)
     col_sums = np.sum(search[y1:y2, :], axis=0)
     cols = np.where(col_sums > 10)[0]
     if len(cols) == 0: return None
@@ -81,10 +73,7 @@ def find_victory_modal(frame):
     return (y1, y2, x1, x2)
 
 def find_buttons_in_modal(frame, modal):
-    """
-    Ищет зелёные (Again/Next) и тёмные (Return) кнопки в модалке.
-    Возвращает список (x, y, w, h, color_type) где color_type: 'green' или 'dark'.
-    """
+    """Ищет кнопки в модалке. Возвращает список (x, y, w, h, color_type)."""
     if not modal: return []
     y1, y2, x1, x2 = modal
     crop = frame[y1:y2, x1:x2]
@@ -92,23 +81,17 @@ def find_buttons_in_modal(frame, modal):
     if h == 0 or w == 0: return []
     
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    
-    # Зелёные кнопки (Again/Next): H=40-85, S=100+, V=50+
     green_mask = cv2.inRange(hsv, np.array([40, 100, 50]), np.array([85, 255, 255]))
-    
-    # Тёмные кнопки (Return): V < 50
     dark_mask = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, 50]))
     
     buttons = []
     
-    # Находим зелёные кнопки
     contours_g, _ = cv2.findContours(green_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for cnt in contours_g:
         x, y, w, h = cv2.boundingRect(cnt)
-        if w > 30 and h > 20 and h < 100:  # фильтр по размеру кнопки
+        if w > 30 and h > 20 and h < 100:
             buttons.append((x+x1, y+y1, w, h, 'green'))
     
-    # Находим тёмные кнопки
     contours_d, _ = cv2.findContours(dark_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for cnt in contours_d:
         x, y, w, h = cv2.boundingRect(cnt)
@@ -135,13 +118,10 @@ def parse_hp(line):
     return (c,m) if c>0 and m>0 else None
 
 def parse_hp_from_ocr(text):
-    """Парсит HP из OCR текста, где HP и цифры могут быть на разных строках."""
-    # Сначала ищем строку с HP и /
     for ln in text.split('\n'):
         if re.search(r'\bHP\b', ln, re.I) and '/' in ln:
             hp = parse_hp(ln)
             if hp: return hp
-    # Fallback: ищем любую строку с M и /
     for ln in text.split('\n'):
         if 'M' in ln and '/' in ln:
             hp = parse_hp(ln)
@@ -301,20 +281,16 @@ class Bot:
             self.ui.ind_act.state("ok" if ch!=self.last_hash else "bad"); self.last_hash=ch
             now=time.time()
 
-            # 1) Проверка экранов
             if now-self.last_screen>0.6:
                 self.last_screen=now
                 if self._handle_results(frame): continue
 
-            # 2) Восстановление
             if self.recovery: self._recovery_step(frame); continue
 
-            # 3) HP
             if now-self.last_hp>1.2:
                 self.last_hp=now
                 self._read_hp(frame)
 
-            # 4) Атака
             if now-self.last_action>=self.interval:
                 self._act(frame)
                 self.last_action=now
@@ -338,7 +314,7 @@ class Bot:
                     return
                 else:
                     self.hp_fail_count += 1
-                    self.log(f"HP из кэша не найден (попытка {self.hp_fail_count}/3). OCR: '{txt[:80]}'")
+                    self.log(f"HP из кэша не найден (попытка {self.hp_fail_count}/3)")
                     if self.hp_fail_count >= 3:
                         self.log("Сброс кэша HP")
                         self.hp_region_cache = None
@@ -374,25 +350,29 @@ class Bot:
             self.ui.root.after(0, lambda: self.ui.feed_add("Критический HP"))
 
     def _handle_results(self,frame):
-        # Ищем модалку Victory по бирюзовому цвету
         modal = find_victory_modal(frame)
         if not modal:
-            # Проверяем поражение (тёмный экран с текстом)
             return False
         
         y1, y2, x1, x2 = modal
         modal_crop = frame[y1:y2, x1:x2]
         txt = self._text(modal_crop)
-        self.log(f"Модалка найдена: y={y1}-{y2}, x={x1}-{x2}. OCR: '{txt[:100]}'")
         
-        if not re.search(r'Victory', txt, re.I):
-            # Возможно поражение
-            if re.search(r'Defeat|You Died', txt, re.I):
-                self.log("ПОРАЖЕНИЕ")
-                self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Поражение")); return True
+        # Проверяем, что это действительно Victory или Defeat
+        is_victory = re.search(r'Victory', txt, re.I)
+        is_defeat = re.search(r'Defeat|You Died', txt, re.I)
+        
+        if not is_victory and not is_defeat:
+            # Ложное срабатывание — не модалка результатов
             return False
         
-        # Victory найден
+        self.log(f"Модалка результатов: y={y1}-{y2}, x={x1}-{x2}")
+        
+        if is_defeat:
+            self.log("ПОРАЖЕНИЕ")
+            self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Поражение")); return True
+        
+        # Victory
         if not self.seen_victory and time.time()-self.last_victory>2:
             self.seen_victory=True; self.last_victory=time.time(); self.victory_stuck=time.time()
             self.wins+=1; self.ui.root.after(0,self.ui.update_wins,self.wins)
@@ -403,26 +383,26 @@ class Bot:
             self.log(f"Лимит {self.limit} достигнут")
             self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Лимит")); return True
         
-        # Ищем кнопки в модалке
         buttons = find_buttons_in_modal(frame, modal)
         self.log(f"Найдено кнопок: {len(buttons)}")
         
         again_btn = None
         return_btn = None
-        next_btn = None
         
         for bx, by, bw, bh, btype in buttons:
-            # OCR кнопки
-            btn_crop = frame[by:by+bh, bx:bx+bw]
+            # OCR только центра кнопки (не всей области)
+            center_y = by + bh//2
+            center_x = bx + bw//2
+            # Берём небольшую область вокруг центра кнопки
+            btn_crop = frame[max(0,center_y-15):min(self._H,center_y+15), 
+                            max(0,center_x-30):min(self._W,center_x+30)]
             btn_txt = self._text(btn_crop).strip().lower()
             self.log(f"Кнопка ({bx},{by}) {btype}: '{btn_txt}'")
             
             if 'again' in btn_txt and btype == 'green':
-                again_btn = (bx+bw/2, by+bh/2)
-            elif 'next' in btn_txt and btype == 'green':
-                next_btn = (bx+bw/2, by+bh/2)
+                again_btn = (bx+bw//2, by+bh//2)
             elif 'return' in btn_txt:
-                return_btn = (bx+bw/2, by+bh/2)
+                return_btn = (bx+bw//2, by+bh//2)
         
         if not self.critical and again_btn:
             self.log(f"Клик Again на {again_btn}")
@@ -433,7 +413,7 @@ class Bot:
             self.click(self._hwnd, *return_btn)
             self._start_recovery(); self.seen_victory=False; return True
         else:
-            self.log(f"Нужные кнопки не найдены. Again={again_btn}, Return={return_btn}, Critical={self.critical}")
+            self.log(f"Кнопки не найдены. Again={again_btn}, Return={return_btn}")
             if time.time()-self.victory_stuck>6:
                 self.log("Victory застрял >6 сек")
                 self.ui.root.after(0,lambda:self.ui.feed_add("Не могу найти кнопку — пауза"))
@@ -456,7 +436,7 @@ class Bot:
         txt=self._text(crop_rel(frame,REG["beasts_health"]))
         hp=parse_hp_from_ocr(txt)
         if not hp:
-            self.log(f"Health не найден. OCR: '{txt[:80]}'")
+            self.log(f"Health не найден")
             time.sleep(1.0); return
         target=hp[1]*self.hp_target/100
         if hp[0]>=target:
@@ -545,15 +525,13 @@ class Bot:
         if x2 > self._W: x2 = self._W
         c=frame[int(TECH_Y[0]*self._H):int(TECH_Y[1]*self._H),x1:x2]
         t=self._text(c)
-        self.log(f"Техника {slot} OCR: '{t[:60]}'")
+        self.log(f"Техника {slot} OCR: '{t[:80]}'")
         return tech_ok(t) if t else False
 
     def _record_loot(self,frame):
-        # Ищем модалку и берём область наград
         modal = find_victory_modal(frame)
         if not modal: return
         y1, y2, x1, x2 = modal
-        # Область наград — середина модалки (ниже заголовка, выше кнопок)
         loot_y1 = y1 + int((y2-y1)*0.3)
         loot_y2 = y2 - int((y2-y1)*0.25)
         loot_crop = frame[loot_y1:loot_y2, x1:x2]
