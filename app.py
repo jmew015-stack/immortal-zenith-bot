@@ -1,6 +1,6 @@
 """
-Immortal Zenith Bot — счётчик раундов как главная логика.
-Повтор действия до 5 раз с шагом 0.2 сек, если раунд не сменился.
+Immortal Zenith Bot — режим A: последовательная ротация с откатом к A.
+Главная логика — счётчик раундов. Внутри повторов проверяется Victory/Defeat (Н2).
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -23,20 +23,16 @@ REG = {
     "list":         (0.05, 0.20, 0.95, 0.90),
     "rewards":      (0.15, 0.70, 0.15, 0.85),
 }
-# Зона OCR для "BATTLE · ROUND N"
 ROUND_BAND = (0.02, 0.10, 0.42, 0.20)
 TECH_Y = (0.60, 0.75)
 TECH_X = (0.02, 0.196)
-
 BTN_ZONES = [
     (0.55, 0.68, 0.35, 0.65),
     (0.50, 0.72, 0.25, 0.75),
     (0.45, 0.75, 0.15, 0.85),
     (0.40, 0.80, 0.00, 0.50),
 ]
-
-# Максимум повторов действия, если раунд не сменился
-MAX_ROUNDS_RETRY = 5
+MAX_RETRY = 5
 RETRY_DELAY = 0.2
 ANIM_WAIT = 0.5
 
@@ -51,7 +47,6 @@ def db():
         at TEXT, enemy TEXT, result TEXT, hp_min INT, hp_last INT, hp_max INT, loot TEXT)""")
     return con
 
-# ── HP ────────────────────────────────────────────────────────────────────────
 def find_hp_strip(frame):
     if frame is None: return None
     h, w = frame.shape[:2]
@@ -65,22 +60,14 @@ def find_hp_strip(frame):
     best_row = int(np.argmax(row_sums)) + h//2
     return (max(0,best_row-25), min(h,best_row+25), 0, min(w, int(w*0.55)))
 
-# ── СЧЁТЧИК РАУНДОВ ───────────────────────────────────────────────────────────
 def normalize_ocr(s):
-    """Исправляет типичные ошибки OCR для цифр."""
     return s.upper().replace('I','1').replace('l','1').replace('O','0').replace('S','5').replace('B','8').replace('Z','2').replace('G','6').replace('T','7')
 
 def find_round_number(frame, ocr_func):
-    """
-    Возвращает int (номер раунда) или None.
-    Ищет "BATTLE · ROUND N" в ROUND_BAND.
-    """
     crop = crop_rel(frame, ROUND_BAND)
     if crop.size == 0: return None
-    # Preprocessing: grayscale + threshold для улучшения OCR
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    # Апскейл ×2
     big = cv2.resize(thresh, (thresh.shape[1]*2, thresh.shape[0]*2), interpolation=cv2.INTER_CUBIC)
     items = ocr_func(big)
     if not items: return None
@@ -88,23 +75,15 @@ def find_round_number(frame, ocr_func):
         if len(it) < 2: continue
         raw = str(it[1]).strip()
         norm = normalize_ocr(raw)
-        # Прямой поиск: ROUND N
         m = re.search(r'ROUND\s*[:·]?\s*(\d+)', norm)
-        if m:
-            return int(m.group(1))
-        # Fuzzy: ищем "ROUND" с совпадением >=60%
+        if m: return int(m.group(1))
         if difflib.SequenceMatcher(None, 'ROUND', norm).ratio() >= 0.6:
-            # Ищем цифру после ROUND
             m2 = re.search(r'(\d+)', norm)
-            if m2:
-                return int(m2.group(1))
-        # Альтернатива: ищем паттерн "ROUND" + любая цифра/буква
+            if m2: return int(m2.group(1))
         m3 = re.search(r'RO[UN]{1,2}D\s*[:·]?\s*([0-9]+)', norm)
-        if m3:
-            return int(m3.group(1))
+        if m3: return int(m3.group(1))
     return None
 
-# ── Детект конца боя ──────────────────────────────────────────────────────────
 def is_rewards_screen(text):
     if not text: return False
     if re.search(r'Victory', text, re.I): return True
@@ -141,7 +120,6 @@ def locate_buttons_in_zone(frame, y1, y2, x1, x2):
         x, y, w, h = darks[-1]; ret = (sx1 + x + w/2, sy1 + y + h/2)
     return again, ret
 
-# ── Парсеры ───────────────────────────────────────────────────────────────────
 def parse_number(t):
     m = re.search(r'([0-9]+[.,]?[0-9]*)\s*([KkMm])?', t)
     if not m: return 0.0
@@ -210,7 +188,6 @@ class Indicator(tk.Label):
     def pack2(self,side="left",padx=4):
         self.pack(side=side,padx=(padx,0)); self.lab.pack(side=side,padx=(2,padx))
 
-# ── Bot ───────────────────────────────────────────────────────────────────────
 class Bot:
     def __init__(self,ui):
         self.ui=ui; self.engine=RapidOCR()
@@ -228,11 +205,10 @@ class Bot:
         self.equip=0; self.cons=0
         self.hp_region_cache=None; self.hp_fail_count=0; self.hp_read_first=False
         self.cached_again=None; self.cached_return=None
-        self.battle_ended=False
-        self.hp_invalid_count=0
-        # СЧЁТЧИК РАУНДОВ — главная логика
-        self.current_round = None
-        self.debug_logs=[]; self.frame_before=None
+        self.battle_ended=False; self.hp_invalid_count=0
+        self.current_round=None
+        self.rot_index=0   # позиция в ротации (для режима A и B)
+        self.debug_logs=[]
 
     def log(self,msg):
         line=f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] {msg}"
@@ -245,7 +221,7 @@ class Bot:
         self.hp_read_first=False; self.debug_logs=[]
         self.cached_again=None; self.cached_return=None
         self.battle_ended=False; self.hp_invalid_count=0
-        self.current_round=None
+        self.current_round=None; self.rot_index=0
         self.log("=== Сессия запущена ===")
         if self.running: self.paused=False; self.ui.status.set("Работает"); return
         self.running=True; self.paused=False
@@ -260,15 +236,12 @@ class Bot:
         self.log("=== Сессия остановлена ===")
 
     def test_round(self):
-        """Кнопка Тест — читает раунд один раз и пишет в лог."""
         h=self.hwnd()
         if not h or not self.active():
-            self.log("ТЕСТ: окно игры не активно")
-            return
+            self.log("ТЕСТ: окно игры не активно"); return
         frame=self.capture(h)
         if frame is None:
-            self.log("ТЕСТ: не удалось захватить экран")
-            return
+            self.log("ТЕСТ: не удалось захватить экран"); return
         self._H,self._W=frame.shape[:2]
         r=find_round_number(frame, self._do_ocr)
         if r is None:
@@ -325,8 +298,16 @@ class Bot:
             g=cv2.cvtColor(cv2.resize(f,(8,8)),cv2.COLOR_BGR2GRAY); return int(g.mean()*1000)
         except Exception: return 0
 
+    # ── Проверка Victory/Defeat (для Н2) ──────────────────────────────────────
+    def _check_victory_or_defeat(self, frame):
+        crop = crop_rel(frame, REG["rewards"])
+        txt = self._text(crop)
+        if re.search(r'Defeat|You Died', txt, re.I): return 'defeat'
+        if is_rewards_screen(txt): return 'victory'
+        return None
+
     def loop(self):
-        self.log(f"Цикл запущен. Интервал: {self.interval*1000:.0f} мс")
+        self.log(f"Цикл запущен. Режим: {self.mode}. Интервал: {self.interval*1000:.0f} мс")
         while self.running:
             if self.paused: time.sleep(0.15); continue
             h=self.hwnd()
@@ -338,20 +319,20 @@ class Bot:
             self._H,self._W=frame.shape[:2]
             ch=self._hash(frame); self.ui.ind_act.state("ok" if ch!=self.last_hash else "bad"); self.last_hash=ch
 
-            # 1) Если бой окончен — ищем кнопки
+            # 1) Если бой окончен — обрабатываем модалку
             if self.battle_ended:
                 if self._handle_victory_screen(frame): continue
                 time.sleep(0.2); continue
 
-            # 2) Проверяем конец боя
-            if not self.battle_ended and time.time()-self.last_screen>0.5:
+            # 2) Обычная проверка конца боя
+            if time.time()-self.last_screen>0.5:
                 self.last_screen=time.time()
-                if self._check_battle_ended(frame): continue
+                if self._check_and_enter_victory(frame): continue
 
             # 3) Восстановление
             if self.recovery: self._recovery_step(frame); continue
 
-            # 4) Инициализация раунда при первом входе в бой
+            # 4) Инициализация раунда
             if self.current_round is None:
                 r=find_round_number(frame, self._do_ocr)
                 if r is not None:
@@ -359,8 +340,7 @@ class Bot:
                     self.log(f"РАУНД ИНИЦИАЛИЗИРОВАН: {r}")
                     self.ui.root.after(0, self.ui.show_round, r)
                 else:
-                    self.log("Раунд не определён, жду...")
-                    time.sleep(0.3); continue
+                    self.log("Раунд не определён, жду..."); time.sleep(0.3); continue
 
             # 5) HP
             if time.time()-self.last_hp>1.2:
@@ -368,87 +348,160 @@ class Bot:
                 if not self._read_hp(frame):
                     self.hp_invalid_count+=1
                     if self.hp_invalid_count>=2:
-                        self.log(f"HP не читается {self.hp_invalid_count} раз — проверяю зону наград")
-                        self._check_battle_ended(frame)
+                        self.log(f"HP не читается {self.hp_invalid_count} раз — проверяю Victory")
+                        if self._check_and_enter_victory(frame): continue
                 else:
                     self.hp_invalid_count=0
 
-            # 6) ГЛАВНОЕ: действие + проверка смены раунда с повтором
-            self._perform_action_with_round_check(frame)
+            # 6) ОДИН ХОД по режиму
+            self._do_turn(frame)
             time.sleep(0.01)
 
-    def _perform_action_with_round_check(self, frame):
-        """
-        Выполняет действие, затем проверяет смену раунда.
-        Если раунд не сменился — повтор до MAX_ROUNDS_RETRY раз.
-        Если после всех повторов не сменился — СТОП.
-        """
-        prev_round = self.current_round
-        for attempt in range(MAX_ROUNDS_RETRY):
-            # Выполняем действие
-            self._do_one_action(frame)
-            # Ждём анимацию
-            time.sleep(ANIM_WAIT)
-            # Захватываем и проверяем раунд
-            h=self._hwnd
-            new_frame=self.capture(h)
-            if new_frame is None:
-                self.log("Повтор: не удалось захватить экран")
-                time.sleep(RETRY_DELAY); continue
-            self._H,self._W=new_frame.shape[:2]
-            new_round=find_round_number(new_frame, self._do_ocr)
-            self.log(f"Проверка раунда (попытка {attempt+1}/{MAX_ROUNDS_RETRY}): было={prev_round}, стало={new_round}")
-            if new_round is not None and new_round != prev_round:
-                # Раунд сменился — успех
-                self.current_round=new_round
-                self.ui.root.after(0, self.ui.show_round, new_round)
-                self.log(f"РАУНД СМЕНИЛСЯ: {prev_round} → {new_round}")
-                return
-            # Не сменился — ждём и повторяем
-            time.sleep(RETRY_DELAY)
-            frame=new_frame
-        # Все попытки исчерпаны
-        self.log(f"РАУНД НЕ СМЕНИЛСЯ после {MAX_ROUNDS_RETRY} попыток — СТОП")
-        self.ui.root.after(0, lambda: self.ui.feed_add("Раунд не сменился — стоп"))
-        self.stop()
+    def _check_and_enter_victory(self, frame):
+        vr = self._check_victory_or_defeat(frame)
+        if vr == 'defeat':
+            self.log("ПОРАЖЕНИЕ"); self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Поражение")); return True
+        if vr == 'victory':
+            self._enter_victory(frame); return True
+        return False
 
-    def _do_one_action(self, frame):
-        """Одно действие: Focus → техники → A."""
-        if self.use_focus:
-            t=self._text(crop_rel(frame,REG["focus"]))
-            ready=focus_ready(t) if t else False
-            if t and ready:
-                self.log(">>> F (Focus)"); pydirectinput.press("f"); return
-        en=[s for s in self.slots if s['enabled']]
-        if en:
-            if self.mode in ("A","C"):
-                for s in en:
-                    if self._tech_ok(frame,s['slot']):
-                        self.log(f">>> {s['slot']}"); pydirectinput.press(str(s['slot'])); return
-            elif self.mode=="B":
-                i=self.ui.seq%len(en); s=en[i]
-                if self._tech_ok(frame,s['slot']):
-                    self.log(f">>> {s['slot']} (B)"); pydirectinput.press(str(s['slot'])); self.ui.seq=(i+1)%len(en); return
-        self.log(">>> A"); pydirectinput.press("a")
+    def _enter_victory(self, frame):
+        self.log("БОЙ ОКОНЧЕН (Victory)")
+        self.battle_ended = True
+        self.victory_stuck = time.time()
+        if not self.seen_victory and time.time()-self.last_victory>2:
+            self.seen_victory=True; self.last_victory=time.time()
+            self.wins+=1; self.ui.root.after(0,self.ui.update_wins,self.wins)
+            self.log(f"ПОБЕДА #{self.wins}")
+            self._record_loot(frame)
+        self.current_round=None
+        self.ui.root.after(0, self.ui.show_round, None)
 
-    def _check_battle_ended(self, frame):
-        crop = crop_rel(frame, REG["rewards"])
-        txt = self._text(crop)
-        self.log(f"Проверка конца боя: '{txt[:150]}'")
-        if is_rewards_screen(txt):
-            self.log(f"БОЙ ОКОНЧЕН. OCR: '{txt[:120]}'")
-            self.battle_ended = True
-            self.victory_stuck = time.time()
-            if not self.seen_victory and time.time()-self.last_victory>2:
-                self.seen_victory=True; self.last_victory=time.time()
-                self.wins+=1; self.ui.root.after(0,self.ui.update_wins,self.wins)
-                self.log(f"ПОБЕДА #{self.wins}")
-                self._record_loot(frame)
-            # Сбрасываем счётчик раунда — новый бой начнётся с Round 1
-            self.current_round=None
-            self.ui.root.after(0, self.ui.show_round, None)
+    # ── Ход по режиму ─────────────────────────────────────────────────────────
+    def _do_turn(self, frame):
+        if self.mode == "A":
+            self._turn_mode_A()
+        elif self.mode == "B":
+            self._turn_mode_B()
+        elif self.mode == "C":
+            self._turn_mode_C()
+
+    def _press_and_verify(self, key, label=""):
+        """
+        Нажимает key, затем до MAX_RETRY раз проверяет:
+        - Victory/Defeat (Н2) → возвращает ('victory'/'defeat',)
+        - смена раунда (новое > старое) → ('round', new_round)
+        - иначе повтор (шаг RETRY_DELAY)
+        После исчерпания → ('fail',)
+        """
+        prev = self.current_round
+        for attempt in range(MAX_RETRY):
+            if key == 'A':
+                pydirectinput.press('a')
+            elif key == 'F':
+                pydirectinput.press('f')
+            else:
+                pydirectinput.press(str(key))
+            self.log(f"Нажато {key} {label} (попытка {attempt+1}/{MAX_RETRY})")
+            time.sleep(ANIM_WAIT if attempt == 0 else RETRY_DELAY)
+            frame = self.capture(self._hwnd)
+            if frame is None: continue
+            self._H,self._W=frame.shape[:2]
+            vr = self._check_victory_or_defeat(frame)
+            if vr == 'victory':
+                self.log("Во время повторов обнаружен Victory")
+                return ('victory',)
+            if vr == 'defeat':
+                return ('defeat',)
+            new_round = find_round_number(frame, self._do_ocr)
+            if new_round is not None and prev is not None and new_round > prev:
+                self.log(f"Раунд сменился: {prev} → {new_round}")
+                return ('round', new_round)
+        return ('fail',)
+
+    def _handle_verify_result(self, res, advance_on_A):
+        """Обработка результата _press_and_verify. Возвращает True если ход успешен."""
+        if res[0] == 'victory':
+            frame = self.capture(self._hwnd)
+            if frame is not None: self._enter_victory(frame)
+            return False
+        if res[0] == 'defeat':
+            self.log("ПОРАЖЕНИЕ"); self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Поражение")); return False
+        if res[0] == 'round':
+            self.current_round = res[1]
+            self.ui.root.after(0, self.ui.show_round, res[1])
             return True
         return False
+
+    def _turn_mode_A(self):
+        """Последовательная ротация. Неудача способности → A (до 5). Успех A → возврат к той же способности."""
+        rot = [s['slot'] for s in self.slots if s['enabled']]
+        if not rot:
+            res = self._press_and_verify('A', '(нет способностей)')
+            if self._handle_verify_result(res, False): return
+            self.log("A не сработало за 5 повторов и Victory нет — СТОП")
+            self.stop(); return
+        slot = rot[self.rot_index % len(rot)]
+        res = self._press_and_verify(slot, f'(слот {slot})')
+        if res[0] in ('victory','defeat'):
+            self._handle_verify_result(res, False); return
+        if res[0] == 'round':
+            self._handle_verify_result(res, False)
+            self.rot_index += 1
+            self.log(f"Способность {slot} сработала → следующая в ротации")
+            return
+        # способность не прошла → A
+        self.log(f"Способность {slot} не прошла за {MAX_RETRY} повторов → пробую A")
+        resA = self._press_and_verify('A', '(заполнитель)')
+        if resA[0] in ('victory','defeat'):
+            self._handle_verify_result(resA, False); return
+        if resA[0] == 'round':
+            self._handle_verify_result(resA, False)
+            self.log("A сработало → остаёмся на способности (индекс не двигается)")
+            return
+        self.log(f"Ни {slot}, ни A не дали смены раунда и Victory нет за {MAX_RETRY} повторов — СТОП")
+        self.ui.root.after(0, lambda: self.ui.feed_add("Действие не подтверждено — стоп"))
+        self.stop()
+
+    def _turn_mode_B(self):
+        """Чистая последовательная: A тоже двигает индекс."""
+        rot = [s['slot'] for s in self.slots if s['enabled']]
+        if not rot:
+            res = self._press_and_verify('A', '(нет способностей)')
+            if self._handle_verify_result(res, True): return
+            self.stop(); return
+        slot = rot[self.rot_index % len(rot)]
+        res = self._press_and_verify(slot, f'(слот {slot})')
+        if res[0] in ('victory','defeat'):
+            self._handle_verify_result(res, False); return
+        if res[0] == 'round':
+            self._handle_verify_result(res, False); self.rot_index += 1; return
+        resA = self._press_and_verify('A', '(заполнитель)')
+        if resA[0] in ('victory','defeat'):
+            self._handle_verify_result(resA, False); return
+        if resA[0] == 'round':
+            self._handle_verify_result(resA, False); self.rot_index += 1; return
+        self.log("B: ничего не сработало — СТОП"); self.stop()
+
+    def _turn_mode_C(self):
+        """Приоритет: всегда первая включённая способность; неудача → A → возврат к первой."""
+        rot = [s['slot'] for s in self.slots if s['enabled']]
+        if not rot:
+            res = self._press_and_verify('A', '(нет способностей)')
+            if self._handle_verify_result(res, False): return
+            self.stop(); return
+        slot = rot[0]
+        res = self._press_and_verify(slot, f'(приоритет {slot})')
+        if res[0] in ('victory','defeat'):
+            self._handle_verify_result(res, False); return
+        if res[0] == 'round':
+            self._handle_verify_result(res, False); return
+        resA = self._press_and_verify('A', '(заполнитель)')
+        if resA[0] in ('victory','defeat'):
+            self._handle_verify_result(resA, False); return
+        if resA[0] == 'round':
+            self._handle_verify_result(resA, False); return
+        self.log("C: ничего не сработало — СТОП"); self.stop()
 
     def _handle_victory_screen(self, frame):
         if self.cached_again and not self.critical:
@@ -479,14 +532,14 @@ class Bot:
     def _after_again(self):
         self.battle_ended=False; self.seen_victory=False
         self.cached_again=None; self.cached_return=None
-        self.hp_invalid_count=0; self.current_round=None
+        self.hp_invalid_count=0; self.current_round=None; self.rot_index=0
         self.ui.root.after(0, self.ui.show_round, None)
         time.sleep(1.0)
 
     def _after_return(self):
         self.battle_ended=False; self.seen_victory=False
         self.cached_again=None; self.cached_return=None
-        self.hp_invalid_count=0; self.current_round=None
+        self.hp_invalid_count=0; self.current_round=None; self.rot_index=0
         self.ui.root.after(0, self.ui.show_round, None)
         self._start_recovery()
 
@@ -611,7 +664,6 @@ class Bot:
         con.commit(); con.close()
         self.ui.root.after(0,self.ui.update_summary)
 
-# ── UI ────────────────────────────────────────────────────────────────────────
 class App:
     def __init__(self,root):
         self.root=root; root.title("Immortal Zenith Bot"); root.geometry("1200x800"); root.minsize(1000,680)
@@ -633,7 +685,6 @@ class App:
         self.ind_game=Indicator(hd,"Игра"); self.ind_game.pack2()
         self.ind_act=Indicator(hd,"Действие"); self.ind_act.pack2()
         tk.Label(hd,textvariable=self.status,fg="#cdd6f4",bg="#1e1e2e").pack(side="left",padx=12)
-        # Счётчик раундов в шапке
         tk.Label(hd,text="Раунд:",fg="#cdd6f4",bg="#1e1e2e",font=("Segoe UI",10,"bold")).pack(side="left",padx=(12,2))
         tk.Label(hd,textvariable=self.round_var,fg="#f9e2af",bg="#1e1e2e",font=("Segoe UI",14,"bold")).pack(side="left",padx=2)
         bb=ttk.Frame(hd); bb.pack(side="right")
@@ -653,9 +704,10 @@ class App:
         ttk.Checkbutton(ff,text="Использовать Focus",variable=self.focus_var,command=self.bot._sync).pack()
         rf=ttk.LabelFrame(L,text="Режим ротации",padding=6); rf.pack(fill="x",pady=4)
         self.rot=tk.StringVar(value="A")
-        for mid,lab,tip in [("A","A — Строгий приоритет","Всегда бьёт сильнейшей доступной.\nЕсли 2 нет — бьёт 1, потом 3..."),
-                            ("B","B — Последовательная","Бьёт по очереди 1→2→3→4.\nПока 2 на КД — долбит A."),
-                            ("C","C — Приоритет+проверка","Как A, но после действия\nснова проверяет топ-приоритет.")]:
+        for mid,lab,tip in [
+            ("A","A — Последовательная (с откатом к A)","Включённые слоты по очереди 1→3→1→3.\nНеудача способности → A (до 5 повторов).\nУспех A → возврат к той же способности.\nПобедa/поражение проверяется в каждом повторе."),
+            ("B","B — Последовательная","Бьёт по очереди включённых слотов.\nНеудача → A (до 5). Успех A → следующая."),
+            ("C","C — Приоритет","Всегда первая включённая способность.\nНеудача → A → возврат к первой.")]:
             row=ttk.Frame(rf); row.pack(fill="x",pady=1)
             ttk.Radiobutton(row,text=lab,variable=self.rot,value=mid,command=self.bot._sync).pack(side="left")
             hb=tk.Label(row,text="[?]",fg="#89b4fa",bg="#1e1e2e",cursor="hand2",font=("Segoe UI",10,"underline")); hb.pack(side="left",padx=4)
@@ -663,8 +715,7 @@ class App:
         inf=ttk.Frame(L); inf.pack(fill="x",pady=4)
         ttk.Label(inf,text="Интервал (мс):").pack(side="left")
         ttk.Spinbox(inf,from_=50,to=5000,textvariable=self.interval,width=8,command=self.bot._sync).pack(side="left",padx=6)
-        tk.Label(inf,text="дефолт 400",fg="#6c7086",bg="#1e1e2e").pack(side="left")
-        tk.Label(inf,text=f"Повторов: {MAX_ROUNDS_RETRY} × {RETRY_DELAY}с",fg="#6c7086",bg="#1e1e2e").pack(side="left",padx=8)
+        tk.Label(inf,text=f"Повторов: {MAX_RETRY} × {RETRY_DELAY}с",fg="#6c7086",bg="#1e1e2e").pack(side="left",padx=8)
         sf=ttk.LabelFrame(L,text="Сводка сессии",padding=6); sf.pack(fill="x",pady=4)
         self.sum={}
         for k,d in [("w","🏆 Победы: 0"),("c","💰 Валюта: 0"),("x","⚔ Spear: +0 XP"),("e","Essence: —"),
