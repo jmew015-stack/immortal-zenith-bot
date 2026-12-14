@@ -1,5 +1,5 @@
 """
-Immortal Zenith Bot — OCR для поиска кнопок Again/Return.
+Immortal Zenith Bot — возврат к рабочей версии HP + захват до/после действия.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -35,30 +35,29 @@ def db():
         at TEXT, enemy TEXT, result TEXT, hp_min INT, hp_last INT, hp_max INT, loot TEXT)""")
     return con
 
-# ── Цветовые детекторы ────────────────────────────────────────────────────────
+# ── HP детектор (ранняя версия, которая работала) ─────────────────────────────
 def find_hp_strip(frame):
-    """Находит красную полоску HP только в нижней части экрана."""
+    """Находит красную полоску HP в нижней половине, левой половине."""
     if frame is None: return None
     h, w = frame.shape[:2]
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     mask = cv2.bitwise_or(cv2.inRange(hsv, np.array([0,100,100]), np.array([10,255,255])),
                           cv2.inRange(hsv, np.array([160,100,100]), np.array([180,255,255])))
-    # Ищем только в нижней трети, левая половина
-    search = mask[int(h*0.6):, :w//2]
+    search = mask[h//2:, :w//2]  # нижняя половина, левая половина
     if search.size == 0: return None
     row_sums = np.sum(search, axis=1)
     if np.max(row_sums) < 50: return None
-    best_row = int(np.argmax(row_sums)) + int(h*0.6)
+    best_row = int(np.argmax(row_sums)) + h//2
     y1 = max(0, best_row - 25); y2 = min(h, best_row + 25)
-    return (y1, y2, 0, min(w, int(w*0.55)))
+    x1 = 0; x2 = min(w, int(w * 0.55))
+    return (y1, y2, x1, x2)
 
 def find_victory_modal(frame):
-    """Ищет бирюзовый заголовок VICTORY! только в центре-верх экрана."""
+    """Ищет бирюзовый заголовок VICTORY! в центре-верх экрана."""
     if frame is None: return None
     h, w = frame.shape[:2]
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, np.array([80, 100, 50]), np.array([100, 255, 255]))
-    # Ищем только в центре-верх (где модалка Victory)
     search = mask[int(h*0.2):int(h*0.5), int(w*0.3):int(w*0.7)]
     if search.size == 0: return None
     row_sums = np.sum(search, axis=1)
@@ -78,7 +77,6 @@ def find_buttons_by_ocr(frame, modal):
     """Ищет кнопки Again/Return через OCR в нижней части модалки."""
     if not modal: return []
     y1, y2, x1, x2 = modal
-    # Берём нижнюю треть модалки
     btn_y1 = y1 + int((y2-y1) * 0.65)
     btn_y2 = y2
     btn_crop = frame[btn_y1:btn_y2, x1:x2]
@@ -194,6 +192,7 @@ class Bot:
         self.hp_fail_count = 0
         self.hp_read_first = False
         self.debug_logs = []
+        self.frame_before = None  # для захвата до действия
 
     def log(self, msg: str):
         ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
@@ -298,14 +297,25 @@ class Bot:
 
             if self.recovery: self._recovery_step(frame); continue
 
+            # Читаем HP сразу после захвата
             if now-self.last_hp>1.2:
                 self.last_hp=now
                 self._read_hp(frame)
 
+            # Захват до действия
+            self.frame_before = frame.copy()
+
+            # Выполняем действие
             if now-self.last_action>=self.interval:
                 self._act(frame)
                 self.last_action=now
                 self.last_hash=0
+                # Захват после действия через небольшую задержку
+                time.sleep(0.1)
+                frame_after = self.capture(h)
+                if frame_after is not None:
+                    # Сравниваем HP до и после
+                    self._compare_hp(self.frame_before, frame_after)
 
             time.sleep(0.01)
 
@@ -347,6 +357,21 @@ class Bot:
         else:
             self.log("Не удалось распарсить HP")
 
+    def _compare_hp(self, frame_before, frame_after):
+        """Сравнивает HP до и после действия, обновляет если изменилось."""
+        if not self.hp_region_cache:
+            return
+        y1, y2, x1, x2 = self.hp_region_cache
+        hp_before = frame_before[y1:y2, x1:x2]
+        hp_after = frame_after[y1:y2, x1:x2]
+        txt_before = self._text(hp_before)
+        txt_after = self._text(hp_after)
+        if txt_before != txt_after:
+            self.log(f"HP изменился: '{txt_before[:50]}' → '{txt_after[:50]}'")
+            hp = parse_hp_from_ocr(txt_after)
+            if hp:
+                self._apply_hp(hp)
+
     def _apply_hp(self, hp):
         self.hp_read_first = True
         self.hp_max = hp[1]
@@ -381,7 +406,6 @@ class Bot:
             self.log("ПОРАЖЕНИЕ")
             self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Поражение")); return True
         
-        # Victory найден — увеличиваем счётчик
         if not self.seen_victory and time.time()-self.last_victory>2:
             self.seen_victory=True; self.last_victory=time.time(); self.victory_stuck=time.time()
             self.wins+=1; self.ui.root.after(0,self.ui.update_wins,self.wins)
@@ -392,7 +416,6 @@ class Bot:
             self.log(f"Лимит {self.limit} достигнут")
             self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Лимит")); return True
         
-        # Ищем кнопки через OCR
         buttons = find_buttons_by_ocr(frame, modal)
         self.log(f"Найдено кнопок через OCR: {len(buttons)}")
         
