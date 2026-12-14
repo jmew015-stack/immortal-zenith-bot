@@ -1,6 +1,7 @@
 """
 Immortal Zenith Bot — режим A: последовательная ротация с откатом к A.
 Главная логика — счётчик раундов. Внутри повторов проверяется Victory/Defeat (Н2).
+Расширенная кнопка Тест: показывает координаты областей OCR раунда и HP.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -207,7 +208,7 @@ class Bot:
         self.cached_again=None; self.cached_return=None
         self.battle_ended=False; self.hp_invalid_count=0
         self.current_round=None
-        self.rot_index=0   # позиция в ротации (для режима A и B)
+        self.rot_index=0
         self.debug_logs=[]
 
     def log(self,msg):
@@ -236,20 +237,66 @@ class Bot:
         self.log("=== Сессия остановлена ===")
 
     def test_round(self):
+        """Кнопка Тест — показывает координаты областей OCR раунда и HP."""
         h=self.hwnd()
         if not h or not self.active():
-            self.log("ТЕСТ: окно игры не активно"); return
+            self.log("ТЕСТ: окно игры не активно")
+            return
         frame=self.capture(h)
         if frame is None:
-            self.log("ТЕСТ: не удалось захватить экран"); return
+            self.log("ТЕСТ: не удалось захватить экран")
+            return
         self._H,self._W=frame.shape[:2]
+        
+        self.log(f"=== ДИАГНОСТИКА ОБЛАСТЕЙ OCR ===")
+        self.log(f"Размер кадра: {self._W}x{self._H} пикселей")
+        
+        # Область OCR раунда
+        rx1, ry1 = int(ROUND_BAND[0]*self._W), int(ROUND_BAND[1]*self._H)
+        rx2, ry2 = int(ROUND_BAND[2]*self._W), int(ROUND_BAND[3]*self._H)
+        self.log(f"--- Область OCR РАУНДА ---")
+        self.log(f"Пиксели: x={rx1}-{rx2}, y={ry1}-{ry2}")
+        self.log(f"Доли: ({ROUND_BAND[0]:.2f}, {ROUND_BAND[1]:.2f}, {ROUND_BAND[2]:.2f}, {ROUND_BAND[3]:.2f})")
+        
         r=find_round_number(frame, self._do_ocr)
         if r is None:
-            self.log("ТЕСТ: раунд НЕ распознан")
+            self.log(f"Результат: раунд НЕ распознан")
         else:
-            self.log(f"ТЕСТ: текущий раунд = {r}")
+            self.log(f"Результат: раунд = {r}")
             self.current_round = r
             self.ui.root.after(0, self.ui.show_round, r)
+        
+        # Сырой OCR текст области раунда
+        crop_round = crop_rel(frame, ROUND_BAND)
+        gray = cv2.cvtColor(crop_round, cv2.COLOR_BGR2GRAY)
+        _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        big = cv2.resize(thresh, (thresh.shape[1]*2, thresh.shape[0]*2), interpolation=cv2.INTER_CUBIC)
+        items_round = self._do_ocr(big)
+        raw_text_round = "\n".join([str(it[1]) for it in items_round if len(it)>=2])
+        self.log(f"Сырой OCR (раунд): '{raw_text_round[:100]}'")
+        
+        # Область OCR HP
+        hp_region = find_hp_strip(frame)
+        self.log(f"--- Область OCR HP ---")
+        if hp_region:
+            y1,y2,x1,x2 = hp_region
+            self.log(f"Пиксели: x={x1}-{x2}, y={y1}-{y2}")
+            # Вычисляем доли
+            hp_rel = (x1/self._W, y1/self._H, x2/self._W, y2/self._H)
+            self.log(f"Доли: ({hp_rel[0]:.3f}, {hp_rel[1]:.3f}, {hp_rel[2]:.3f}, {hp_rel[3]:.3f})")
+            
+            hp_crop = frame[y1:y2, x1:x2]
+            hp_txt = self._text(hp_crop)
+            hp = parse_hp_from_ocr(hp_txt)
+            if hp:
+                self.log(f"Результат: HP = {fmt_num(hp[0])} / {fmt_num(hp[1])} ({hp[0]/hp[1]*100:.1f}%)")
+            else:
+                self.log(f"Результат: HP не распознан")
+            self.log(f"Сырой OCR (HP): '{hp_txt[:80]}'")
+        else:
+            self.log(f"Результат: красная полоска HP не найдена")
+        
+        self.log(f"=== КОНЕЦ ДИАГНОСТИКИ ===")
 
     def _sync(self):
         b=self; u=self.ui
@@ -298,7 +345,6 @@ class Bot:
             g=cv2.cvtColor(cv2.resize(f,(8,8)),cv2.COLOR_BGR2GRAY); return int(g.mean()*1000)
         except Exception: return 0
 
-    # ── Проверка Victory/Defeat (для Н2) ──────────────────────────────────────
     def _check_victory_or_defeat(self, frame):
         crop = crop_rel(frame, REG["rewards"])
         txt = self._text(crop)
@@ -319,20 +365,16 @@ class Bot:
             self._H,self._W=frame.shape[:2]
             ch=self._hash(frame); self.ui.ind_act.state("ok" if ch!=self.last_hash else "bad"); self.last_hash=ch
 
-            # 1) Если бой окончен — обрабатываем модалку
             if self.battle_ended:
                 if self._handle_victory_screen(frame): continue
                 time.sleep(0.2); continue
 
-            # 2) Обычная проверка конца боя
             if time.time()-self.last_screen>0.5:
                 self.last_screen=time.time()
                 if self._check_and_enter_victory(frame): continue
 
-            # 3) Восстановление
             if self.recovery: self._recovery_step(frame); continue
 
-            # 4) Инициализация раунда
             if self.current_round is None:
                 r=find_round_number(frame, self._do_ocr)
                 if r is not None:
@@ -342,7 +384,6 @@ class Bot:
                 else:
                     self.log("Раунд не определён, жду..."); time.sleep(0.3); continue
 
-            # 5) HP
             if time.time()-self.last_hp>1.2:
                 self.last_hp=time.time()
                 if not self._read_hp(frame):
@@ -353,7 +394,6 @@ class Bot:
                 else:
                     self.hp_invalid_count=0
 
-            # 6) ОДИН ХОД по режиму
             self._do_turn(frame)
             time.sleep(0.01)
 
@@ -377,7 +417,6 @@ class Bot:
         self.current_round=None
         self.ui.root.after(0, self.ui.show_round, None)
 
-    # ── Ход по режиму ─────────────────────────────────────────────────────────
     def _do_turn(self, frame):
         if self.mode == "A":
             self._turn_mode_A()
@@ -387,13 +426,6 @@ class Bot:
             self._turn_mode_C()
 
     def _press_and_verify(self, key, label=""):
-        """
-        Нажимает key, затем до MAX_RETRY раз проверяет:
-        - Victory/Defeat (Н2) → возвращает ('victory'/'defeat',)
-        - смена раунда (новое > старое) → ('round', new_round)
-        - иначе повтор (шаг RETRY_DELAY)
-        После исчерпания → ('fail',)
-        """
         prev = self.current_round
         for attempt in range(MAX_RETRY):
             if key == 'A':
@@ -420,7 +452,6 @@ class Bot:
         return ('fail',)
 
     def _handle_verify_result(self, res, advance_on_A):
-        """Обработка результата _press_and_verify. Возвращает True если ход успешен."""
         if res[0] == 'victory':
             frame = self.capture(self._hwnd)
             if frame is not None: self._enter_victory(frame)
@@ -434,7 +465,6 @@ class Bot:
         return False
 
     def _turn_mode_A(self):
-        """Последовательная ротация. Неудача способности → A (до 5). Успех A → возврат к той же способности."""
         rot = [s['slot'] for s in self.slots if s['enabled']]
         if not rot:
             res = self._press_and_verify('A', '(нет способностей)')
@@ -450,7 +480,6 @@ class Bot:
             self.rot_index += 1
             self.log(f"Способность {slot} сработала → следующая в ротации")
             return
-        # способность не прошла → A
         self.log(f"Способность {slot} не прошла за {MAX_RETRY} повторов → пробую A")
         resA = self._press_and_verify('A', '(заполнитель)')
         if resA[0] in ('victory','defeat'):
@@ -464,7 +493,6 @@ class Bot:
         self.stop()
 
     def _turn_mode_B(self):
-        """Чистая последовательная: A тоже двигает индекс."""
         rot = [s['slot'] for s in self.slots if s['enabled']]
         if not rot:
             res = self._press_and_verify('A', '(нет способностей)')
@@ -484,7 +512,6 @@ class Bot:
         self.log("B: ничего не сработало — СТОП"); self.stop()
 
     def _turn_mode_C(self):
-        """Приоритет: всегда первая включённая способность; неудача → A → возврат к первой."""
         rot = [s['slot'] for s in self.slots if s['enabled']]
         if not rot:
             res = self._press_and_verify('A', '(нет способностей)')
