@@ -1,5 +1,6 @@
 """
-Immortal Zenith Bot — с кэшированием области HP и приоритетом чтения.
+Immortal Zenith Bot — с подробными логами для диагностики.
+Атака НЕ зависит от HP. Логи показывают всё, что видит бот.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -36,49 +37,27 @@ def db():
         at TEXT, enemy TEXT, result TEXT, hp_min INT, hp_last INT, hp_max INT, loot TEXT)""")
     return con
 
-# ── ЦВЕТОВОЙ ДЕТЕКТОР HP С КЭШИРОВАНИЕМ ──────────────────────────────────────
+# ── Цветовой детектор HP ──────────────────────────────────────────────────────
 def find_hp_strip(frame):
-    """
-    Находит полоску HP по красному цвету.
-    Возвращает (y1, y2, x1, x2) — область для OCR.
-    """
+    """Находит красную полоску HP. Возвращает (y1, y2, x1, x2) или None."""
     if frame is None: return None
     h, w = frame.shape[:2]
-    
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    
-    # Красный цвет в HSV
-    lower_red1 = np.array([0, 100, 100])
-    upper_red1 = np.array([10, 255, 255])
-    lower_red2 = np.array([160, 100, 100])
-    upper_red2 = np.array([180, 255, 255])
-    
-    mask1 = cv2.inRange(hsv, lower_red1, upper_red1)
-    mask2 = cv2.inRange(hsv, lower_red2, upper_red2)
-    red_mask = cv2.bitwise_or(mask1, mask2)
-    
-    # Ищем в нижней половине, левой части (там полоски персонажа)
-    search_area = red_mask[h//2:, :w//2]
-    
-    if search_area.size == 0:
-        return None
-    
-    row_sums = np.sum(search_area, axis=1)
-    
-    if len(row_sums) == 0 or np.max(row_sums) < 50:
-        return None
-    
-    # Находим строку с максимумом красных
-    best_row = np.argmax(row_sums) + h//2
-    
-    # Область ±20 пикселей по Y
-    y1 = max(0, best_row - 20)
-    y2 = min(h, best_row + 20)
-    
-    # По X: от начала кадра до правой части (чтобы захватить все цифры)
+    lower_red1 = np.array([0, 100, 100]); upper_red1 = np.array([10, 255, 255])
+    lower_red2 = np.array([160, 100, 100]); upper_red2 = np.array([180, 255, 255])
+    mask = cv2.bitwise_or(cv2.inRange(hsv, lower_red1, upper_red1),
+                          cv2.inRange(hsv, lower_red2, upper_red2))
+    # Ищем в нижней половине, левой части
+    search = mask[h//2:, :w//2]
+    if search.size == 0: return None
+    row_sums = np.sum(search, axis=1)
+    if np.max(row_sums) < 50: return None
+    best_row = int(np.argmax(row_sums)) + h//2
+    y1 = max(0, best_row - 25)
+    y2 = min(h, best_row + 25)
+    # Расширяем вправо на 35% ширины — захватывает цифры на белом фоне
     x1 = 0
-    x2 = min(w, int(w * 0.5))  # левая половина кадра
-    
+    x2 = min(w, int(w * 0.55))
     return (y1, y2, x1, x2)
 
 # ── Парсеры ───────────────────────────────────────────────────────────────────
@@ -161,24 +140,39 @@ class Bot:
         self.limit_on=False; self.limit=100
         self.cur=0; self.wxp=0; self.wtype="Spear"; self.ess={}; self.man=0; self.mat=0
         self.equip=0; self.cons=0
-        # Кэш области HP
-        self.hp_region_cache = None  # (y1, y2, x1, x2)
-        self.hp_read_first = False  # флаг: HP прочитан хотя бы раз
+        # Кэш и счётчики провалов
+        self.hp_region_cache = None
+        self.hp_fail_count = 0
+        self.hp_read_first = False
+        self.debug_logs = []  # буфер логов
+
+    def log(self, msg: str):
+        """Записать отладочное сообщение."""
+        ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+        line = f"[{ts}] {msg}"
+        self.debug_logs.append(line)
+        if len(self.debug_logs) > 2000:
+            self.debug_logs = self.debug_logs[-1000:]
+        self.ui.root.after(0, lambda: self.ui.feed_add_debug(line))
 
     def start(self):
         self._sync()
-        self.hp_region_cache = None  # сброс кэша при старте
+        self.hp_region_cache = None
+        self.hp_fail_count = 0
         self.hp_read_first = False
+        self.debug_logs = []
+        self.log("=== Сессия запущена ===")
         if self.running: self.paused=False; self.ui.status.set("Работает"); return
         self.running=True; self.paused=False
         self.thread=threading.Thread(target=self.loop,daemon=True); self.thread.start()
         self.ui.status.set("Работает")
     def pause(self):
-        if self.running: self.paused=True; self.ui.status.set("Пауза")
+        if self.running: self.paused=True; self.ui.status.set("Пауза"); self.log("Пауза")
     def resume(self):
-        if self.running: self.paused=False; self.ui.status.set("Работает")
+        if self.running: self.paused=False; self.ui.status.set("Работает"); self.log("Возобновлено")
     def stop(self):
         self.running=False; self.paused=False; self.recovery=False; self.ui.status.set("Остановлен")
+        self.log("=== Сессия остановлена ===")
 
     def _sync(self):
         b=self; u=self.ui
@@ -236,11 +230,13 @@ class Bot:
         except Exception: return 0
 
     def loop(self):
+        self.log(f"Цикл запущен. Интервал атаки: {self.interval*1000:.0f} мс")
         while self.running:
             if self.paused: time.sleep(0.15); continue
             h=self.hwnd()
             if not h or not self.active():
-                self.ui.ind_game.state("bad"); self.ui.status.set("Ожидание активного окна"); time.sleep(0.4); continue
+                self.ui.ind_game.state("bad"); self.ui.status.set("Ожидание активного окна")
+                time.sleep(0.4); continue
             self.ui.ind_game.state("ok"); self._hwnd=h
             frame=self.capture(h)
             if frame is None: time.sleep(0.1); continue
@@ -248,54 +244,86 @@ class Bot:
             ch=self._hash(frame)
             self.ui.ind_act.state("ok" if ch!=self.last_hash else "bad"); self.last_hash=ch
             now=time.time()
+
+            # 1) Проверка экранов (независимо от HP)
             if now-self.last_screen>0.6:
                 self.last_screen=now
                 if self._handle_results(frame): continue
+
+            # 2) Восстановление (если активно)
             if self.recovery: self._recovery_step(frame); continue
-            # ПРИОРИТЕТ: сначала читаем HP (без задержки при первом вызове)
-            if not self.hp_read_first or now-self.last_hp>1.2:
-                self.last_hp=now; self._read_hp(frame)
+
+            # 3) Чтение HP — параллельно, НЕ блокирует атаку
+            if now-self.last_hp>1.2:
+                self.last_hp=now
+                self._read_hp(frame)
+
+            # 4) АТАКА — всегда, независимо от HP
             if now-self.last_action>=self.interval:
-                self._act(frame); self.last_action=now; self.last_hash=0
+                self._act(frame)
+                self.last_action=now
+                self.last_hash=0
+
             time.sleep(0.01)
 
     def _read_hp(self,frame):
-        # Если кэш есть — используем его
+        """Читает HP. Атака не зависит от результата."""
+        # Если кэш есть — используем, но проверяем валидность
         if self.hp_region_cache:
             y1, y2, x1, x2 = self.hp_region_cache
-            hp_crop = frame[y1:y2, x1:x2]
-        else:
-            # Первый раз: ищем по красному цвету
-            hp_region = find_hp_strip(frame)
-            if not hp_region:
-                return
-            y1, y2, x1, x2 = hp_region
-            # Расширяем вправо на 200px для захвата всех цифр
-            x2 = min(self._W, x2 + 200)
-            # Сохраняем в кэш
-            self.hp_region_cache = (y1, y2, x1, x2)
-        
+            # Проверяем, что кэш ещё в пределах кадра
+            if y2 > self._H or x2 > self._W:
+                self.log(f"Кэш HP вне кадра ({y2}>{self._H} или {x2}>{self._W}) — сброс")
+                self.hp_region_cache = None
+            else:
+                hp_crop = frame[y1:y2, x1:x2]
+                txt = self._text(hp_crop)
+                hp = parse_hp_labeled(txt, r'\bHP\b')
+                if hp:
+                    self._apply_hp(hp)
+                    self.hp_fail_count = 0
+                    return
+                else:
+                    self.hp_fail_count += 1
+                    self.log(f"HP из кэша не найден (попытка {self.hp_fail_count}/3). OCR: '{txt[:80]}'")
+                    if self.hp_fail_count >= 3:
+                        self.log("Слишком много провалов — сбрасываю кэш и ищу заново")
+                        self.hp_region_cache = None
+                        self.hp_fail_count = 0
+
+        # Первый раз или после сброса — ищем по цвету
+        region = find_hp_strip(frame)
+        if not region:
+            self.log("Красная полоска HP не найдена по цвету")
+            return
+        y1, y2, x1, x2 = region
+        self.log(f"HP-полоска найдена: y={y1}-{y2}, x={x1}-{x2} (кадр {self._W}x{self._H})")
+        self.hp_region_cache = region
+        hp_crop = frame[y1:y2, x1:x2]
         txt = self._text(hp_crop)
-        
-        # Парсим HP
+        self.log(f"OCR HP: '{txt[:100]}'")
         hp = parse_hp_labeled(txt, r'\bHP\b')
         if not hp:
             for ln in txt.split('\n'):
                 if 'M' in ln and '/' in ln:
                     hp = parse_hp(ln)
                     if hp: break
-        
-        if not hp: return
-        
+        if hp:
+            self._apply_hp(hp)
+        else:
+            self.log("Не удалось распарсить HP из текста")
+
+    def _apply_hp(self, hp):
         self.hp_read_first = True
         self.hp_max = hp[1]
         if self.hp_min == 0 or hp[0] < self.hp_min: self.hp_min = hp[0]
         self.hp_last = hp[0]
         pct = hp[0]/hp[1]*100 if hp[1] else 0
+        self.log(f"HP применён: {fmt_num(hp[0])} / {fmt_num(hp[1])} ({pct:.1f}%)")
         self.ui.root.after(0, self.ui.show_hp, hp[0], hp[1], pct)
-        
         if pct <= self.hp_crit and not self.critical:
             self.critical = True
+            self.log(f"КРИТИЧЕСКИЙ HP: {pct:.1f}% <= {self.hp_crit}%")
             self.ui.root.after(0, lambda: self.ui.feed_add("Критический HP зафиксирован"))
 
     def _handle_results(self,frame):
@@ -304,20 +332,32 @@ class Bot:
             if not self.seen_victory and time.time()-self.last_victory>2:
                 self.seen_victory=True; self.last_victory=time.time(); self.victory_stuck=time.time()
                 self.wins+=1; self.ui.root.after(0,self.ui.update_wins,self.wins)
+                self.log(f"ПОБЕДА #{self.wins}")
                 self._record_loot(frame)
             if self.limit_on and self.wins>=self.limit:
+                self.log(f"Лимит {self.limit} достигнут — стоп")
                 self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Лимит побед — стоп")); return True
             if not self.critical:
                 pos=self._find_text(crop,r'\bAgain\b')
-                if pos: self.click(self._hwnd,*self._abs(pos)); time.sleep(1.0); self.seen_victory=False; return True
+                if pos:
+                    self.log(f"Клик Again на ({pos[0]:.0f},{pos[1]:.0f})")
+                    self.click(self._hwnd,*self._abs(pos)); time.sleep(1.0); self.seen_victory=False; return True
+                else:
+                    self.log("Кнопка Again НЕ найдена на Victory")
             else:
                 pos=self._find_text(crop,r'\bReturn\b')
-                if pos: self.click(self._hwnd,*self._abs(pos)); self._start_recovery(); self.seen_victory=False; return True
+                if pos:
+                    self.log(f"Клик Return на ({pos[0]:.0f},{pos[1]:.0f})")
+                    self.click(self._hwnd,*self._abs(pos)); self._start_recovery(); self.seen_victory=False; return True
+                else:
+                    self.log("Кнопка Return НЕ найдена на Victory")
             if time.time()-self.victory_stuck>6:
-                self.ui.root.after(0,lambda:self.ui.feed_add("Не могу найти кнопку на Victory — пауза"))
+                self.log("Victory застрял >6 сек — пауза")
+                self.ui.root.after(0,lambda:self.ui.feed_add("Не могу найти кнопку — пауза"))
                 self.pause()
             return True
         if re.search(r'Defeat|You Died',txt,re.I):
+            self.log("ПОРАЖЕНИЕ — стоп")
             self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Поражение — стоп")); return True
         return False
 
@@ -330,6 +370,7 @@ class Bot:
         target=self.hp_max*self.hp_target/100 if self.hp_max else 0
         need=max(0,target-self.rec_hp)
         self.rec_dur=(need/self.hp_rate if self.hp_rate>0 else 0) or 0.1
+        self.log(f"Реген: hp_last={fmt_num(self.rec_hp)}, target={fmt_num(target)}, время={self.rec_dur:.0f}с")
         self.ui.root.after(0,lambda:self.ui.status.set("Восстановление HP"))
 
     def _recovery_step(self,frame):
@@ -339,18 +380,24 @@ class Bot:
         if rem>0: time.sleep(0.3); return
         txt=self._text(crop_rel(frame,REG["beasts_health"]))
         hp=parse_hp_labeled(txt,r'\bHealth\b')
-        if not hp: time.sleep(1.0); return
+        if not hp:
+            self.log(f"Health не найден после таймера. OCR: '{txt[:80]}'")
+            time.sleep(1.0); return
         target=hp[1]*self.hp_target/100
         if hp[0]>=target:
+            self.log(f"HP восстановлен: {fmt_num(hp[0])} >= {fmt_num(target)}")
             if self._find_and_challenge(frame):
                 self.recovery=False; self.critical=False
                 self.ui.root.after(0,lambda:self.ui.status.set("Работает"))
         else:
+            self.log(f"HP ещё не готов: {fmt_num(hp[0])} < {fmt_num(target)} — пересчёт")
             self.rec_start=time.time(); self.rec_hp=hp[0]
             self.rec_dur=max(0.5,(target-hp[0])/self.hp_rate if self.hp_rate>0 else 0.5)
 
     def _find_and_challenge(self,frame):
-        if not self.saved_enemy: return True
+        if not self.saved_enemy:
+            self.log("Имя противника не сохранено — пропускаю поиск")
+            return True
         crop=crop_rel(frame,REG["list"]); items=self._do_ocr(crop)
         skip=re.compile(r'Challenge|Drops|Tier|Health|Energy|Stamina|Realm|Suggestion|All types|All elements|Combat Log|Back|Solo|Bonus|left',re.I)
         cands=[]
@@ -361,47 +408,79 @@ class Bot:
             r=names_match(self.saved_enemy,txt)
             if r>=0.75:
                 box=it[0]; cx=sum(p[0] for p in box)/4; cy=sum(p[1] for p in box)/4
-                cands.append((cx,cy,r))
+                cands.append((cx,cy,r,txt))
+        self.log(f"Поиск '{self.saved_enemy}': найдено {len(cands)} кандидатов")
         if len(cands)==0: self._scroll(frame); return False
         if len(cands)>1:
-            self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Неоднозначный поиск противника — стоп")); return False
-        cx,cy,_=cands[0]
+            self.log(f"Несколько совпадений: {[c[3] for c in cands]}")
+            self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Неоднозначный поиск — стоп")); return False
+        cx,cy,_,name=cands[0]
         ox=int(REG["list"][0]*self._W); oy=int(REG["list"][1]*self._H)
+        self.log(f"Клик Challenge под '{name}' на ({ox+cx:.0f},{oy+cy+self._H*0.06:.0f})")
         self.click(self._hwnd, ox+cx, oy+cy+self._H*0.06)
         time.sleep(1.0); return True
 
     def _scroll(self,frame):
+        self.log("Прокрутка списка вниз")
         sx,sy=win32gui.ClientToScreen(self._hwnd,(int(self._W*0.5),int(self._H*0.6)))
         ctypes.windll.user32.SetCursorPos(sx,sy)
         pydirectinput.scroll(-3, x=sx, y=sy); time.sleep(0.5)
 
     def _act(self,frame):
+        """Атака. Работает ВСЕГДА, независимо от HP."""
+        # Сохраняем имя противника (один раз)
         if self.saved_enemy is None:
             nm=self._text(crop_rel(frame,REG["enemy_name"])).split('\n')
             nm=[x for x in nm if x.strip() and not re.search(r'\d',x)]
-            if nm: self.saved_enemy=nm[0].strip()
+            if nm:
+                self.saved_enemy=nm[0].strip()
+                self.log(f"Противник сохранён: '{self.saved_enemy}'")
+
+        # 1) Focus
         if self.use_focus:
             t=self._text(crop_rel(frame,REG["focus"]))
-            if t and focus_ready(t): pydirectinput.press("f"); return
+            ready = focus_ready(t) if t else False
+            self.log(f"Focus OCR: '{t[:60]}' → готов={ready}")
+            if t and ready:
+                self.log(">>> Нажата F (Focus)")
+                pydirectinput.press("f")
+                time.sleep(self.interval)
+                return
+
+        # 2) Техники
         en=[s for s in self.slots if s['enabled']]
         if en:
+            used = False
             if self.mode in ("A","C"):
                 for s in en:
-                    if self._tech_ok(frame,s['slot']):
+                    ok = self._tech_ok(frame,s['slot'])
+                    self.log(f"Техника {s['slot']}: доступна={ok}")
+                    if ok:
+                        self.log(f">>> Нажата {s['slot']}")
                         pydirectinput.press(str(s['slot']))
                         time.sleep(self.interval)
-                        return
+                        used = True
+                        break
             elif self.mode=="B":
                 i=self.ui.seq%len(en); s=en[i]
-                if self._tech_ok(frame,s['slot']):
+                ok = self._tech_ok(frame,s['slot'])
+                self.log(f"Техника {s['slot']} (очередь): доступна={ok}")
+                if ok:
+                    self.log(f">>> Нажата {s['slot']} (ротация B)")
                     pydirectinput.press(str(s['slot']))
                     self.ui.seq=(i+1)%len(en)
                     time.sleep(self.interval)
-                    return
+                    used = True
+            if used: return
+
+        # 3) Обычная атака
+        self.log(">>> Нажата A")
         pydirectinput.press("a")
 
     def _tech_ok(self,frame,slot):
-        x1=int((TECH_X[0]+(slot-1)*TECH_X[1])*self._W); x2=int((TECH_X[0]+slot*TECH_X[1])*self._W)
+        x1=int((TECH_X[0]+(slot-1)*TECH_X[1])*self._W)
+        x2=int((TECH_X[0]+slot*TECH_X[1])*self._W)
+        if x2 > self._W: x2 = self._W
         c=frame[int(TECH_Y[0]*self._H):int(TECH_Y[1]*self._H),x1:x2]
         t=self._text(c)
         return tech_ok(t) if t else False
@@ -420,13 +499,14 @@ class Bot:
             ess_m = re.search(r'\[([DCBAS]\+?)\]',txt,re.I)
             if ess_m:
                 r=ess_m.group(1).upper(); self.ess[r]=self.ess.get(r,0)+1
+                self.log(f"Essence {r}: {txt}")
             if re.match(r'^\d+$',txt):
-                try: self.cur+=int(txt)
+                try: self.cur+=int(txt); self.log(f"Валюта: +{txt}")
                 except: pass
             if re.search(r'[A-Z][a-z]+',txt) and not re.search(r'\d',txt):
-                if re.search(r'core|fragment|ore|stone',txt,re.I): self.mat+=1
-                elif re.search(r'manual|scroll|tome',txt,re.I): self.man+=1
-                elif re.search(r'armor|weapon|blade|spear|staff|ring',txt,re.I): self.equip+=1
+                if re.search(r'core|fragment|ore|stone',txt,re.I): self.mat+=1; self.log(f"Material: {txt}")
+                elif re.search(r'manual|scroll|tome',txt,re.I): self.man+=1; self.log(f"Manual: {txt}")
+                elif re.search(r'armor|weapon|blade|spear|staff|ring',txt,re.I): self.equip+=1; self.log(f"Equipment: {txt}")
             if sc<0.35: txt+=" [ПРОВЕРИТЬ]"
             loot.append(txt)
         con=db(); con.execute("INSERT INTO battles(at,enemy,result,hp_min,hp_last,hp_max,loot) VALUES(?,?,?,?,?,?,?)",
@@ -437,7 +517,7 @@ class Bot:
 # ── UI ────────────────────────────────────────────────────────────────────────
 class App:
     def __init__(self,root):
-        self.root=root; root.title("Immortal Zenith Bot"); root.geometry("1160x760"); root.minsize(1000,680)
+        self.root=root; root.title("Immortal Zenith Bot"); root.geometry("1200x800"); root.minsize(1000,680)
         root.configure(bg="#1e1e2e")
         self.status=tk.StringVar(value="Остановлен"); self.interval=tk.IntVar(value=400)
         self.wins=tk.IntVar(value=0); self.seq=0
@@ -515,10 +595,14 @@ class App:
         self.regen_lbl=tk.Label(hf,text="Время до цели: —",fg="#cdd6f4",bg="#1e1e2e"); self.regen_lbl.pack(anchor="w")
         self.calc_lbl=tk.Label(hf,text="Расчётное HP: —",fg="#a6e3a1",bg="#1e1e2e"); self.calc_lbl.pack(anchor="w")
 
-        lf2=ttk.LabelFrame(R,text="Лента добычи",padding=6); lf2.pack(fill="both",expand=True,pady=4)
-        self.feed=scrolledtext.ScrolledText(lf2,height=10,bg="#11111b",fg="#cdd6f4",font=("Consolas",10))
+        # Лента логов (отладка)
+        lf2=ttk.LabelFrame(R,text="Логи (отладка)",padding=6); lf2.pack(fill="both",expand=True,pady=4)
+        self.feed=scrolledtext.ScrolledText(lf2,height=12,bg="#11111b",fg="#cdd6f4",font=("Consolas",9))
         self.feed.pack(fill="both",expand=True)
-        ttk.Button(R,text="Экспорт CSV",command=self.export).pack(pady=4)
+        btnrow=ttk.Frame(R); btnrow.pack(fill="x",pady=4)
+        ttk.Button(btnrow,text="📋 Копировать логи",command=self.copy_logs).pack(side="left",padx=2)
+        ttk.Button(btnrow,text="🗑 Очистить",command=self.clear_feed).pack(side="left",padx=2)
+        ttk.Button(btnrow,text="Экспорт CSV",command=self.export).pack(side="right",padx=2)
 
     def _toggle(self,s):
         self.t_menu[s].configure(state="readonly" if self.t_en[s].get() else "disabled"); self.bot._sync()
@@ -543,13 +627,28 @@ class App:
         self.sum["m"].configure(text=f"Manuals {b.man}"); self.sum["ma"].configure(text=f"Materials {b.mat}")
         self.sum["eq"].configure(text=f"Equipment {b.equip}"); self.sum["co"].configure(text=f"Consumables {b.cons}")
     def refresh_loot(self):
-        self.feed.configure(state="normal"); self.feed.delete("1.0","end")
-        con=db(); rows=con.execute("SELECT at,loot FROM battles ORDER BY id DESC LIMIT 100").fetchall(); con.close()
-        for s,l in rows: self.feed.insert("end",f"{s[:19]}  {l.replace(chr(10),', ')}\n")
-        self.feed.configure(state="disabled")
+        # Логи не перезаписываем, только добавляем
+        pass
     def feed_add(self,t):
-        self.feed.configure(state="normal"); self.feed.insert("end",f"{datetime.now().strftime('%H:%M:%S')}  {t}\n")
+        self.feed.configure(state="normal")
+        self.feed.insert("end",f"⚔ {datetime.now().strftime('%H:%M:%S')}  {t}\n")
         self.feed.see("end"); self.feed.configure(state="disabled")
+    def feed_add_debug(self,t):
+        self.feed.configure(state="normal")
+        self.feed.insert("end",f"  {t}\n")
+        self.feed.see("end"); self.feed.configure(state="disabled")
+    def copy_logs(self):
+        text = "\n".join(self.bot.debug_logs)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        messagebox.showinfo("Логи скопированы",
+            f"Скопировано {len(self.bot.debug_logs)} строк в буфер обмена.\n\n"
+            "Вставь их мне (Ctrl+V в чат) — я проанализирую.")
+    def clear_feed(self):
+        self.feed.configure(state="normal")
+        self.feed.delete("1.0","end")
+        self.feed.configure(state="disabled")
+        self.bot.debug_logs = []
     def export(self):
         p=filedialog.asksaveasfilename(defaultextension=".csv",filetypes=[("CSV","*.csv")])
         if not p: return
