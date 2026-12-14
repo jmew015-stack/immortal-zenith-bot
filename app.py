@@ -1,6 +1,5 @@
 """
-Immortal Zenith Bot — детект конца боя через OCR наград + многозонный поиск кнопок.
-HP не тронут (h//2, левая половина).
+Immortal Zenith Bot — исправленный детект конца боя.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -21,18 +20,17 @@ REG = {
     "focus":        (0.03, 0.38, 0.20, 0.43),
     "enemy_name":   (0.35, 0.45, 0.65, 0.49),
     "list":         (0.05, 0.20, 0.95, 0.90),
-    # Центральная зона для OCR наград (модалка Victory)
-    "rewards":      (0.25, 0.70, 0.25, 0.75),
+    # Зона наград — центральная модалка (расширена)
+    "rewards":      (0.30, 0.60, 0.30, 0.70),
 }
 TECH_Y = (0.60, 0.75)
 TECH_X = (0.02, 0.196)
 
-# Зоны поиска кнопок (по очереди, с паузой 0.2 сек)
 BTN_ZONES = [
-    (0.55, 0.68, 0.35, 0.65),   # 1. узкая — где кнопки по расчётам
-    (0.50, 0.72, 0.25, 0.75),   # 2. средняя
-    (0.45, 0.75, 0.15, 0.85),   # 3. широкая
-    (0.40, 0.80, 0.00, 0.50),   # 4. вся левая половина
+    (0.55, 0.68, 0.35, 0.65),
+    (0.50, 0.72, 0.25, 0.75),
+    (0.45, 0.75, 0.15, 0.85),
+    (0.40, 0.80, 0.00, 0.50),
 ]
 
 def crop_rel(frame, rel):
@@ -46,7 +44,6 @@ def db():
         at TEXT, enemy TEXT, result TEXT, hp_min INT, hp_last INT, hp_max INT, loot TEXT)""")
     return con
 
-# ── HP (НЕ ТРОГАЕМ — как работало) ────────────────────────────────────────────
 def find_hp_strip(frame):
     if frame is None: return None
     h, w = frame.shape[:2]
@@ -60,32 +57,25 @@ def find_hp_strip(frame):
     best_row = int(np.argmax(row_sums)) + h//2
     return (max(0,best_row-25), min(h,best_row+25), 0, min(w, int(w*0.55)))
 
-# ── Детект конца боя через OCR наград ─────────────────────────────────────────
+# ── Детект конца боя (УПРОЩЁННЫЙ) ─────────────────────────────────────────────
 def is_rewards_screen(text):
-    """
-    Возвращает True если OCR текст содержит признаки экрана наград.
-    Фильтр: нужно хотя бы 2 признака, чтобы не срабатывало в бою.
-    """
+    """Возвращает True если текст содержит хотя бы 1 признак экрана наград."""
     if not text: return False
-    signs = 0
+    # Victory
+    if re.search(r'Victory', text, re.I): return True
     # Mastery / Lv
-    if re.search(r'Mastery|Lv\s*\d', text, re.I): signs += 1
+    if re.search(r'Mastery|Lv\s*\d', text, re.I): return True
     # Essence с рангом
-    if re.search(r'\[[DCBAS]\+?\]', text, re.I): signs += 1
-    # "+1" / "+2" (число с плюсом — признак уровня)
-    if re.search(r'\+\s*\d', text): signs += 1
-    # "XP" с числом перед ним (Spear +270 XP)
-    if re.search(r'\d+\s*XP', text, re.I): signs += 1
-    # "Equipment" / "Materials" / "Manual"
-    if re.search(r'Equipment|Materials|Manual', text, re.I): signs += 1
-    return signs >= 2
+    if re.search(r'\[[DCBAS]\+?\]', text, re.I): return True
+    # "+N" (число с плюсом)
+    if re.search(r'\+\s*\d', text): return True
+    # "XP" с числом
+    if re.search(r'\d+\s*XP', text, re.I): return True
+    # Equipment / Materials / Manual
+    if re.search(r'Equipment|Materials|Manual', text, re.I): return True
+    return False
 
-# ── Поиск кнопок в зоне ───────────────────────────────────────────────────────
 def locate_buttons_in_zone(frame, y1, y2, x1, x2):
-    """
-    Ищет зелёный (Again) и тёмный (Return) прямоугольники в заданной зоне.
-    Возвращает (again_center, return_center) или (None, None).
-    """
     H, W = frame.shape[:2]
     sy1, sy2 = int(y1*H), int(y2*H)
     sx1, sx2 = int(x1*W), int(x2*W)
@@ -94,9 +84,7 @@ def locate_buttons_in_zone(frame, y1, y2, x1, x2):
     if band.size == 0: return None, None
     
     hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
-    # Зелёный (Again / Next)
     green = cv2.inRange(hsv, np.array([40, 80, 40]), np.array([90, 255, 255]))
-    # Тёмный (Return) — низкая яркость
     dark = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, 70]))
     
     def find_rects(mask):
@@ -104,7 +92,6 @@ def locate_buttons_in_zone(frame, y1, y2, x1, x2):
         cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for c in cnts:
             x, y, w, h = cv2.boundingRect(c)
-            # Фильтр по размеру кнопки (примерно 60-120 x 30-50 px)
             if 40 <= w <= 200 and 20 <= h <= 80:
                 out.append((x, y, w, h))
         return sorted(out, key=lambda r: r[0])
@@ -115,19 +102,16 @@ def locate_buttons_in_zone(frame, y1, y2, x1, x2):
     again = None
     ret = None
     
-    # Again = самый левый зелёный
     if greens:
         x, y, w, h = greens[0]
         again = (sx1 + x + w/2, sy1 + y + h/2)
     
-    # Return = самый правый тёмный
     if darks:
         x, y, w, h = darks[-1]
         ret = (sx1 + x + w/2, sy1 + y + h/2)
     
     return again, ret
 
-# ── Парсеры ───────────────────────────────────────────────────────────────────
 def parse_number(t):
     m = re.search(r'([0-9]+[.,]?[0-9]*)\s*([KkMm])?', t)
     if not m: return 0.0
@@ -196,7 +180,6 @@ class Indicator(tk.Label):
     def pack2(self,side="left",padx=4):
         self.pack(side=side,padx=(padx,0)); self.lab.pack(side=side,padx=(2,padx))
 
-# ── Bot ───────────────────────────────────────────────────────────────────────
 class Bot:
     def __init__(self,ui):
         self.ui=ui; self.engine=RapidOCR()
@@ -213,9 +196,7 @@ class Bot:
         self.cur=0; self.wxp=0; self.wtype="Spear"; self.ess={}; self.man=0; self.mat=0
         self.equip=0; self.cons=0
         self.hp_region_cache=None; self.hp_fail_count=0; self.hp_read_first=False
-        # Кэш кнопок
         self.cached_again=None; self.cached_return=None
-        # Флаг: бой окончен, ждём нажатия Again
         self.battle_ended=False
         self.debug_logs=[]; self.frame_before=None
 
@@ -279,7 +260,10 @@ class Bot:
 
     def _do_ocr(self,img):
         try:
-            res,_=self.engine(img); return res or []
+            # Апскейл ×2 для мелкого текста
+            h, w = img.shape[:2]
+            img_big = cv2.resize(img, (w*2, h*2), interpolation=cv2.INTER_CUBIC)
+            res,_=self.engine(img_big); return res or []
         except Exception: return []
 
     def _text(self,c):
@@ -304,17 +288,16 @@ class Bot:
             ch=self._hash(frame); self.ui.ind_act.state("ok" if ch!=self.last_hash else "bad"); self.last_hash=ch
             now=time.time()
 
-            # 1) Проверяем, не окончился ли бой (OCR наград)
+            # 1) Проверяем конец боя
             if not self.battle_ended and now-self.last_screen>0.5:
                 self.last_screen=now
                 if self._check_battle_ended(frame):
                     continue
 
-            # 2) Если бой окончен — ищем кнопки и жмём Again/Return
+            # 2) Если бой окончен — ищем кнопки
             if self.battle_ended:
                 if self._handle_victory_screen(frame):
                     continue
-                # Если не смогли нажать — всё равно продолжаем искать
                 time.sleep(0.2)
                 continue
 
@@ -335,14 +318,14 @@ class Bot:
             time.sleep(0.01)
 
     def _check_battle_ended(self, frame):
-        """Проверяет, окончился ли бой (OCR наград)."""
+        """Проверяет конец боя через OCR наград."""
         crop = crop_rel(frame, REG["rewards"])
         txt = self._text(crop)
+        self.log(f"Проверка конца боя: '{txt[:150]}'")
         if is_rewards_screen(txt):
-            self.log(f"БОЙ ОКОНЧЕН. OCR наград: '{txt[:120]}'")
+            self.log(f"БОЙ ОКОНЧЕН. OCR: '{txt[:120]}'")
             self.battle_ended = True
             self.victory_stuck = time.time()
-            # Записываем победу и лут
             if not self.seen_victory and time.time()-self.last_victory>2:
                 self.seen_victory=True; self.last_victory=time.time()
                 self.wins+=1; self.ui.root.after(0,self.ui.update_wins,self.wins)
@@ -352,8 +335,6 @@ class Bot:
         return False
 
     def _handle_victory_screen(self, frame):
-        """Ищет кнопки Again/Return и кликает."""
-        # Сначала проверяем кэш
         if self.cached_again and not self.critical:
             self.log(f"Клик Again по кэшу {self.cached_again}")
             self.click(self._hwnd, *self.cached_again)
@@ -365,12 +346,10 @@ class Bot:
             self._after_return()
             return True
         
-        # Многозонный поиск
         for i, zone in enumerate(BTN_ZONES):
             again, ret = locate_buttons_in_zone(frame, *zone)
             self.log(f"Зона {i+1} {zone}: Again={again}, Return={ret}")
             if again or ret:
-                # Сохраняем в кэш
                 if again: self.cached_again = again
                 if ret: self.cached_return = ret
                 
@@ -385,14 +364,11 @@ class Bot:
                     self._after_return()
                     return True
             
-            # Пауза 0.2 сек перед следующей зоной
             if i < len(BTN_ZONES) - 1:
                 time.sleep(0.2)
-                # Перезахватываем кадр (модалка могла измениться)
                 frame = self.capture(self._hwnd)
                 if frame is None: break
         
-        # Не нашли ни в одной зоне
         if time.time()-self.victory_stuck>15:
             self.log("Не удалось найти кнопки за 15 сек — пауза")
             self.ui.root.after(0,lambda:self.ui.feed_add("Не могу найти кнопку — пауза"))
@@ -400,16 +376,13 @@ class Bot:
         return False
 
     def _after_again(self):
-        """После клика Again."""
         self.battle_ended = False
         self.seen_victory = False
-        # Сбрасываем кэш кнопок (могут быть в другом месте)
         self.cached_again = None
         self.cached_return = None
         time.sleep(1.0)
 
     def _after_return(self):
-        """После клика Return."""
         self.battle_ended = False
         self.seen_victory = False
         self.cached_again = None
@@ -568,7 +541,6 @@ class Bot:
         con.commit(); con.close()
         self.ui.root.after(0,self.ui.update_summary)
 
-# ── UI ────────────────────────────────────────────────────────────────────────
 class App:
     def __init__(self,root):
         self.root=root; root.title("Immortal Zenith Bot"); root.geometry("1200x800"); root.minsize(1000,680)
