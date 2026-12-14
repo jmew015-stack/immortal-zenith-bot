@@ -1,5 +1,6 @@
 """
-Immortal Zenith Bot — исправленный детект конца боя.
+Immortal Zenith Bot — счётчик раундов как главная логика.
+Повтор действия до 5 раз с шагом 0.2 сек, если раунд не сменился.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -20,9 +21,10 @@ REG = {
     "focus":        (0.03, 0.38, 0.20, 0.43),
     "enemy_name":   (0.35, 0.45, 0.65, 0.49),
     "list":         (0.05, 0.20, 0.95, 0.90),
-    # Зона наград — центральная модалка (расширена)
-    "rewards":      (0.30, 0.60, 0.30, 0.70),
+    "rewards":      (0.15, 0.70, 0.15, 0.85),
 }
+# Зона OCR для "BATTLE · ROUND N"
+ROUND_BAND = (0.02, 0.10, 0.42, 0.20)
 TECH_Y = (0.60, 0.75)
 TECH_X = (0.02, 0.196)
 
@@ -32,6 +34,11 @@ BTN_ZONES = [
     (0.45, 0.75, 0.15, 0.85),
     (0.40, 0.80, 0.00, 0.50),
 ]
+
+# Максимум повторов действия, если раунд не сменился
+MAX_ROUNDS_RETRY = 5
+RETRY_DELAY = 0.2
+ANIM_WAIT = 0.5
 
 def crop_rel(frame, rel):
     h, w = frame.shape[:2]
@@ -44,6 +51,7 @@ def db():
         at TEXT, enemy TEXT, result TEXT, hp_min INT, hp_last INT, hp_max INT, loot TEXT)""")
     return con
 
+# ── HP ────────────────────────────────────────────────────────────────────────
 def find_hp_strip(frame):
     if frame is None: return None
     h, w = frame.shape[:2]
@@ -57,21 +65,53 @@ def find_hp_strip(frame):
     best_row = int(np.argmax(row_sums)) + h//2
     return (max(0,best_row-25), min(h,best_row+25), 0, min(w, int(w*0.55)))
 
-# ── Детект конца боя (УПРОЩЁННЫЙ) ─────────────────────────────────────────────
+# ── СЧЁТЧИК РАУНДОВ ───────────────────────────────────────────────────────────
+def normalize_ocr(s):
+    """Исправляет типичные ошибки OCR для цифр."""
+    return s.upper().replace('I','1').replace('l','1').replace('O','0').replace('S','5').replace('B','8').replace('Z','2').replace('G','6').replace('T','7')
+
+def find_round_number(frame, ocr_func):
+    """
+    Возвращает int (номер раунда) или None.
+    Ищет "BATTLE · ROUND N" в ROUND_BAND.
+    """
+    crop = crop_rel(frame, ROUND_BAND)
+    if crop.size == 0: return None
+    # Preprocessing: grayscale + threshold для улучшения OCR
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # Апскейл ×2
+    big = cv2.resize(thresh, (thresh.shape[1]*2, thresh.shape[0]*2), interpolation=cv2.INTER_CUBIC)
+    items = ocr_func(big)
+    if not items: return None
+    for it in items:
+        if len(it) < 2: continue
+        raw = str(it[1]).strip()
+        norm = normalize_ocr(raw)
+        # Прямой поиск: ROUND N
+        m = re.search(r'ROUND\s*[:·]?\s*(\d+)', norm)
+        if m:
+            return int(m.group(1))
+        # Fuzzy: ищем "ROUND" с совпадением >=60%
+        if difflib.SequenceMatcher(None, 'ROUND', norm).ratio() >= 0.6:
+            # Ищем цифру после ROUND
+            m2 = re.search(r'(\d+)', norm)
+            if m2:
+                return int(m2.group(1))
+        # Альтернатива: ищем паттерн "ROUND" + любая цифра/буква
+        m3 = re.search(r'RO[UN]{1,2}D\s*[:·]?\s*([0-9]+)', norm)
+        if m3:
+            return int(m3.group(1))
+    return None
+
+# ── Детект конца боя ──────────────────────────────────────────────────────────
 def is_rewards_screen(text):
-    """Возвращает True если текст содержит хотя бы 1 признак экрана наград."""
     if not text: return False
-    # Victory
     if re.search(r'Victory', text, re.I): return True
-    # Mastery / Lv
     if re.search(r'Mastery|Lv\s*\d', text, re.I): return True
-    # Essence с рангом
     if re.search(r'\[[DCBAS]\+?\]', text, re.I): return True
-    # "+N" (число с плюсом)
     if re.search(r'\+\s*\d', text): return True
-    # "XP" с числом
     if re.search(r'\d+\s*XP', text, re.I): return True
-    # Equipment / Materials / Manual
     if re.search(r'Equipment|Materials|Manual', text, re.I): return True
     return False
 
@@ -82,11 +122,9 @@ def locate_buttons_in_zone(frame, y1, y2, x1, x2):
     if sy2 <= sy1 or sx2 <= sx1: return None, None
     band = frame[sy1:sy2, sx1:sx2]
     if band.size == 0: return None, None
-    
     hsv = cv2.cvtColor(band, cv2.COLOR_BGR2HSV)
     green = cv2.inRange(hsv, np.array([40, 80, 40]), np.array([90, 255, 255]))
     dark = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, 70]))
-    
     def find_rects(mask):
         out = []
         cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -95,23 +133,15 @@ def locate_buttons_in_zone(frame, y1, y2, x1, x2):
             if 40 <= w <= 200 and 20 <= h <= 80:
                 out.append((x, y, w, h))
         return sorted(out, key=lambda r: r[0])
-    
-    greens = find_rects(green)
-    darks = find_rects(dark)
-    
-    again = None
-    ret = None
-    
+    greens = find_rects(green); darks = find_rects(dark)
+    again = ret = None
     if greens:
-        x, y, w, h = greens[0]
-        again = (sx1 + x + w/2, sy1 + y + h/2)
-    
+        x, y, w, h = greens[0]; again = (sx1 + x + w/2, sy1 + y + h/2)
     if darks:
-        x, y, w, h = darks[-1]
-        ret = (sx1 + x + w/2, sy1 + y + h/2)
-    
+        x, y, w, h = darks[-1]; ret = (sx1 + x + w/2, sy1 + y + h/2)
     return again, ret
 
+# ── Парсеры ───────────────────────────────────────────────────────────────────
 def parse_number(t):
     m = re.search(r'([0-9]+[.,]?[0-9]*)\s*([KkMm])?', t)
     if not m: return 0.0
@@ -180,6 +210,7 @@ class Indicator(tk.Label):
     def pack2(self,side="left",padx=4):
         self.pack(side=side,padx=(padx,0)); self.lab.pack(side=side,padx=(2,padx))
 
+# ── Bot ───────────────────────────────────────────────────────────────────────
 class Bot:
     def __init__(self,ui):
         self.ui=ui; self.engine=RapidOCR()
@@ -198,6 +229,9 @@ class Bot:
         self.hp_region_cache=None; self.hp_fail_count=0; self.hp_read_first=False
         self.cached_again=None; self.cached_return=None
         self.battle_ended=False
+        self.hp_invalid_count=0
+        # СЧЁТЧИК РАУНДОВ — главная логика
+        self.current_round = None
         self.debug_logs=[]; self.frame_before=None
 
     def log(self,msg):
@@ -210,7 +244,8 @@ class Bot:
         self._sync(); self.hp_region_cache=None; self.hp_fail_count=0
         self.hp_read_first=False; self.debug_logs=[]
         self.cached_again=None; self.cached_return=None
-        self.battle_ended=False
+        self.battle_ended=False; self.hp_invalid_count=0
+        self.current_round=None
         self.log("=== Сессия запущена ===")
         if self.running: self.paused=False; self.ui.status.set("Работает"); return
         self.running=True; self.paused=False
@@ -223,6 +258,25 @@ class Bot:
     def stop(self):
         self.running=False; self.paused=False; self.recovery=False; self.ui.status.set("Остановлен")
         self.log("=== Сессия остановлена ===")
+
+    def test_round(self):
+        """Кнопка Тест — читает раунд один раз и пишет в лог."""
+        h=self.hwnd()
+        if not h or not self.active():
+            self.log("ТЕСТ: окно игры не активно")
+            return
+        frame=self.capture(h)
+        if frame is None:
+            self.log("ТЕСТ: не удалось захватить экран")
+            return
+        self._H,self._W=frame.shape[:2]
+        r=find_round_number(frame, self._do_ocr)
+        if r is None:
+            self.log("ТЕСТ: раунд НЕ распознан")
+        else:
+            self.log(f"ТЕСТ: текущий раунд = {r}")
+            self.current_round = r
+            self.ui.root.after(0, self.ui.show_round, r)
 
     def _sync(self):
         b=self; u=self.ui
@@ -260,10 +314,7 @@ class Bot:
 
     def _do_ocr(self,img):
         try:
-            # Апскейл ×2 для мелкого текста
-            h, w = img.shape[:2]
-            img_big = cv2.resize(img, (w*2, h*2), interpolation=cv2.INTER_CUBIC)
-            res,_=self.engine(img_big); return res or []
+            res,_=self.engine(img); return res or []
         except Exception: return []
 
     def _text(self,c):
@@ -275,7 +326,7 @@ class Bot:
         except Exception: return 0
 
     def loop(self):
-        self.log(f"Цикл запущен. Интервал атаки: {self.interval*1000:.0f} мс")
+        self.log(f"Цикл запущен. Интервал: {self.interval*1000:.0f} мс")
         while self.running:
             if self.paused: time.sleep(0.15); continue
             h=self.hwnd()
@@ -286,39 +337,101 @@ class Bot:
             if frame is None: time.sleep(0.1); continue
             self._H,self._W=frame.shape[:2]
             ch=self._hash(frame); self.ui.ind_act.state("ok" if ch!=self.last_hash else "bad"); self.last_hash=ch
-            now=time.time()
 
-            # 1) Проверяем конец боя
-            if not self.battle_ended and now-self.last_screen>0.5:
-                self.last_screen=now
-                if self._check_battle_ended(frame):
-                    continue
-
-            # 2) Если бой окончен — ищем кнопки
+            # 1) Если бой окончен — ищем кнопки
             if self.battle_ended:
-                if self._handle_victory_screen(frame):
-                    continue
-                time.sleep(0.2)
-                continue
+                if self._handle_victory_screen(frame): continue
+                time.sleep(0.2); continue
+
+            # 2) Проверяем конец боя
+            if not self.battle_ended and time.time()-self.last_screen>0.5:
+                self.last_screen=time.time()
+                if self._check_battle_ended(frame): continue
 
             # 3) Восстановление
             if self.recovery: self._recovery_step(frame); continue
 
-            # 4) HP
-            if now-self.last_hp>1.2:
-                self.last_hp=now; self._read_hp(frame)
+            # 4) Инициализация раунда при первом входе в бой
+            if self.current_round is None:
+                r=find_round_number(frame, self._do_ocr)
+                if r is not None:
+                    self.current_round=r
+                    self.log(f"РАУНД ИНИЦИАЛИЗИРОВАН: {r}")
+                    self.ui.root.after(0, self.ui.show_round, r)
+                else:
+                    self.log("Раунд не определён, жду...")
+                    time.sleep(0.3); continue
 
-            # 5) Действие
-            self.frame_before=frame.copy()
-            if now-self.last_action>=self.interval:
-                self._act(frame); self.last_action=now; self.last_hash=0
-                time.sleep(0.1)
-                fa=self.capture(h)
-                if fa is not None: self._compare_hp(self.frame_before,fa)
+            # 5) HP
+            if time.time()-self.last_hp>1.2:
+                self.last_hp=time.time()
+                if not self._read_hp(frame):
+                    self.hp_invalid_count+=1
+                    if self.hp_invalid_count>=2:
+                        self.log(f"HP не читается {self.hp_invalid_count} раз — проверяю зону наград")
+                        self._check_battle_ended(frame)
+                else:
+                    self.hp_invalid_count=0
+
+            # 6) ГЛАВНОЕ: действие + проверка смены раунда с повтором
+            self._perform_action_with_round_check(frame)
             time.sleep(0.01)
 
+    def _perform_action_with_round_check(self, frame):
+        """
+        Выполняет действие, затем проверяет смену раунда.
+        Если раунд не сменился — повтор до MAX_ROUNDS_RETRY раз.
+        Если после всех повторов не сменился — СТОП.
+        """
+        prev_round = self.current_round
+        for attempt in range(MAX_ROUNDS_RETRY):
+            # Выполняем действие
+            self._do_one_action(frame)
+            # Ждём анимацию
+            time.sleep(ANIM_WAIT)
+            # Захватываем и проверяем раунд
+            h=self._hwnd
+            new_frame=self.capture(h)
+            if new_frame is None:
+                self.log("Повтор: не удалось захватить экран")
+                time.sleep(RETRY_DELAY); continue
+            self._H,self._W=new_frame.shape[:2]
+            new_round=find_round_number(new_frame, self._do_ocr)
+            self.log(f"Проверка раунда (попытка {attempt+1}/{MAX_ROUNDS_RETRY}): было={prev_round}, стало={new_round}")
+            if new_round is not None and new_round != prev_round:
+                # Раунд сменился — успех
+                self.current_round=new_round
+                self.ui.root.after(0, self.ui.show_round, new_round)
+                self.log(f"РАУНД СМЕНИЛСЯ: {prev_round} → {new_round}")
+                return
+            # Не сменился — ждём и повторяем
+            time.sleep(RETRY_DELAY)
+            frame=new_frame
+        # Все попытки исчерпаны
+        self.log(f"РАУНД НЕ СМЕНИЛСЯ после {MAX_ROUNDS_RETRY} попыток — СТОП")
+        self.ui.root.after(0, lambda: self.ui.feed_add("Раунд не сменился — стоп"))
+        self.stop()
+
+    def _do_one_action(self, frame):
+        """Одно действие: Focus → техники → A."""
+        if self.use_focus:
+            t=self._text(crop_rel(frame,REG["focus"]))
+            ready=focus_ready(t) if t else False
+            if t and ready:
+                self.log(">>> F (Focus)"); pydirectinput.press("f"); return
+        en=[s for s in self.slots if s['enabled']]
+        if en:
+            if self.mode in ("A","C"):
+                for s in en:
+                    if self._tech_ok(frame,s['slot']):
+                        self.log(f">>> {s['slot']}"); pydirectinput.press(str(s['slot'])); return
+            elif self.mode=="B":
+                i=self.ui.seq%len(en); s=en[i]
+                if self._tech_ok(frame,s['slot']):
+                    self.log(f">>> {s['slot']} (B)"); pydirectinput.press(str(s['slot'])); self.ui.seq=(i+1)%len(en); return
+        self.log(">>> A"); pydirectinput.press("a")
+
     def _check_battle_ended(self, frame):
-        """Проверяет конец боя через OCR наград."""
         crop = crop_rel(frame, REG["rewards"])
         txt = self._text(crop)
         self.log(f"Проверка конца боя: '{txt[:150]}'")
@@ -331,62 +444,50 @@ class Bot:
                 self.wins+=1; self.ui.root.after(0,self.ui.update_wins,self.wins)
                 self.log(f"ПОБЕДА #{self.wins}")
                 self._record_loot(frame)
+            # Сбрасываем счётчик раунда — новый бой начнётся с Round 1
+            self.current_round=None
+            self.ui.root.after(0, self.ui.show_round, None)
             return True
         return False
 
     def _handle_victory_screen(self, frame):
         if self.cached_again and not self.critical:
             self.log(f"Клик Again по кэшу {self.cached_again}")
-            self.click(self._hwnd, *self.cached_again)
-            self._after_again()
-            return True
+            self.click(self._hwnd, *self.cached_again); self._after_again(); return True
         if self.cached_return and self.critical:
             self.log(f"Клик Return по кэшу {self.cached_return}")
-            self.click(self._hwnd, *self.cached_return)
-            self._after_return()
-            return True
-        
+            self.click(self._hwnd, *self.cached_return); self._after_return(); return True
         for i, zone in enumerate(BTN_ZONES):
             again, ret = locate_buttons_in_zone(frame, *zone)
             self.log(f"Зона {i+1} {zone}: Again={again}, Return={ret}")
             if again or ret:
                 if again: self.cached_again = again
                 if ret: self.cached_return = ret
-                
                 if not self.critical and again:
-                    self.log(f"Клик Again {again}")
-                    self.click(self._hwnd, *again)
-                    self._after_again()
-                    return True
+                    self.log(f"Клик Again {again}"); self.click(self._hwnd, *again); self._after_again(); return True
                 elif self.critical and ret:
-                    self.log(f"Клик Return {ret}")
-                    self.click(self._hwnd, *ret)
-                    self._after_return()
-                    return True
-            
+                    self.log(f"Клик Return {ret}"); self.click(self._hwnd, *ret); self._after_return(); return True
             if i < len(BTN_ZONES) - 1:
                 time.sleep(0.2)
                 frame = self.capture(self._hwnd)
                 if frame is None: break
-        
         if time.time()-self.victory_stuck>15:
-            self.log("Не удалось найти кнопки за 15 сек — пауза")
-            self.ui.root.after(0,lambda:self.ui.feed_add("Не могу найти кнопку — пауза"))
-            self.pause()
+            self.log("Victory застрял >15 сек — пауза")
+            self.ui.root.after(0,lambda:self.ui.feed_add("Не могу найти кнопку — пауза")); self.pause()
         return False
 
     def _after_again(self):
-        self.battle_ended = False
-        self.seen_victory = False
-        self.cached_again = None
-        self.cached_return = None
+        self.battle_ended=False; self.seen_victory=False
+        self.cached_again=None; self.cached_return=None
+        self.hp_invalid_count=0; self.current_round=None
+        self.ui.root.after(0, self.ui.show_round, None)
         time.sleep(1.0)
 
     def _after_return(self):
-        self.battle_ended = False
-        self.seen_victory = False
-        self.cached_again = None
-        self.cached_return = None
+        self.battle_ended=False; self.seen_victory=False
+        self.cached_again=None; self.cached_return=None
+        self.hp_invalid_count=0; self.current_round=None
+        self.ui.root.after(0, self.ui.show_round, None)
         self._start_recovery()
 
     def _read_hp(self,frame):
@@ -396,29 +497,21 @@ class Bot:
                 self.log("Кэш HP вне кадра — сброс"); self.hp_region_cache=None
             else:
                 txt=self._text(frame[y1:y2,x1:x2]); hp=parse_hp_from_ocr(txt)
-                if hp: self._apply_hp(hp); self.hp_fail_count=0; return
+                if hp: self._apply_hp(hp); self.hp_fail_count=0; return True
                 self.hp_fail_count+=1
                 self.log(f"HP из кэша не найден ({self.hp_fail_count}/3)")
                 if self.hp_fail_count>=3: self.log("Сброс кэша HP"); self.hp_region_cache=None; self.hp_fail_count=0
+                return False
         region=find_hp_strip(frame)
-        if not region: self.log("Красная полоска HP не найдена"); return
+        if not region: self.log("Красная полоска HP не найдена"); return False
         y1,y2,x1,x2=region
         self.log(f"HP-полоска найдена: y={y1}-{y2}, x={x1}-{x2}")
         self.hp_region_cache=region
         txt=self._text(frame[y1:y2,x1:x2])
         self.log(f"OCR HP: '{txt[:100]}'")
         hp=parse_hp_from_ocr(txt)
-        if hp: self._apply_hp(hp)
-        else: self.log("Не удалось распарсить HP")
-
-    def _compare_hp(self,fb,fa):
-        if not self.hp_region_cache: return
-        y1,y2,x1,x2=self.hp_region_cache
-        tb=self._text(fb[y1:y2,x1:x2]); ta=self._text(fa[y1:y2,x1:x2])
-        if tb!=ta:
-            self.log(f"HP изменился: '{tb[:50]}' → '{ta[:50]}'")
-            hp=parse_hp_from_ocr(ta)
-            if hp: self._apply_hp(hp)
+        if hp: self._apply_hp(hp); return True
+        self.log("Не удалось распарсить HP"); return False
 
     def _apply_hp(self,hp):
         self.hp_read_first=True; self.hp_max=hp[1]
@@ -485,29 +578,6 @@ class Bot:
         sx,sy=win32gui.ClientToScreen(self._hwnd,(int(self._W*0.5),int(self._H*0.6)))
         ctypes.windll.user32.SetCursorPos(sx,sy); pydirectinput.scroll(-3,x=sx,y=sy); time.sleep(0.5)
 
-    def _act(self,frame):
-        if self.saved_enemy is None:
-            nm=self._text(crop_rel(frame,REG["enemy_name"])).split('\n')
-            nm=[x for x in nm if x.strip() and not re.search(r'\d',x)]
-            if nm: self.saved_enemy=nm[0].strip(); self.log(f"Противник: '{self.saved_enemy}'")
-        if self.use_focus:
-            t=self._text(crop_rel(frame,REG["focus"])); ready=focus_ready(t) if t else False
-            self.log(f"Focus: '{t[:60]}' → {ready}")
-            if t and ready: self.log(">>> F"); pydirectinput.press("f"); time.sleep(self.interval); return
-        en=[s for s in self.slots if s['enabled']]
-        if en:
-            used=False
-            if self.mode in ("A","C"):
-                for s in en:
-                    ok=self._tech_ok(frame,s['slot']); self.log(f"Техника {s['slot']}: {ok}")
-                    if ok: self.log(f">>> {s['slot']}"); pydirectinput.press(str(s['slot'])); time.sleep(self.interval); used=True; break
-            elif self.mode=="B":
-                i=self.ui.seq%len(en); s=en[i]; ok=self._tech_ok(frame,s['slot'])
-                self.log(f"Техника {s['slot']} (B): {ok}")
-                if ok: self.log(f">>> {s['slot']} (B)"); pydirectinput.press(str(s['slot'])); self.ui.seq=(i+1)%len(en); time.sleep(self.interval); used=True
-            if used: return
-        self.log(">>> A"); pydirectinput.press("a")
-
     def _tech_ok(self,frame,slot):
         x1=int((TECH_X[0]+(slot-1)*TECH_X[1])*self._W); x2=int((TECH_X[0]+slot*TECH_X[1])*self._W)
         if x2>self._W: x2=self._W
@@ -541,12 +611,14 @@ class Bot:
         con.commit(); con.close()
         self.ui.root.after(0,self.ui.update_summary)
 
+# ── UI ────────────────────────────────────────────────────────────────────────
 class App:
     def __init__(self,root):
         self.root=root; root.title("Immortal Zenith Bot"); root.geometry("1200x800"); root.minsize(1000,680)
         root.configure(bg="#1e1e2e")
         self.status=tk.StringVar(value="Остановлен"); self.interval=tk.IntVar(value=400)
         self.wins=tk.IntVar(value=0); self.seq=0
+        self.round_var=tk.StringVar(value="—")
         self.bot=Bot(self); self._build()
         root.protocol("WM_DELETE_WINDOW",self.close)
 
@@ -561,7 +633,11 @@ class App:
         self.ind_game=Indicator(hd,"Игра"); self.ind_game.pack2()
         self.ind_act=Indicator(hd,"Действие"); self.ind_act.pack2()
         tk.Label(hd,textvariable=self.status,fg="#cdd6f4",bg="#1e1e2e").pack(side="left",padx=12)
+        # Счётчик раундов в шапке
+        tk.Label(hd,text="Раунд:",fg="#cdd6f4",bg="#1e1e2e",font=("Segoe UI",10,"bold")).pack(side="left",padx=(12,2))
+        tk.Label(hd,textvariable=self.round_var,fg="#f9e2af",bg="#1e1e2e",font=("Segoe UI",14,"bold")).pack(side="left",padx=2)
         bb=ttk.Frame(hd); bb.pack(side="right")
+        ttk.Button(bb,text="🧪 Тест раунда",command=self.bot.test_round).pack(side="left",padx=2)
         for t,c in [("Start",self.bot.start),("Pause",self.bot.pause),("Resume",self.bot.resume),("Stop",self.bot.stop)]:
             ttk.Button(bb,text=t,command=c).pack(side="left",padx=2)
         main=ttk.Frame(self.root); main.pack(fill="both",expand=True,padx=12,pady=6)
@@ -588,6 +664,7 @@ class App:
         ttk.Label(inf,text="Интервал (мс):").pack(side="left")
         ttk.Spinbox(inf,from_=50,to=5000,textvariable=self.interval,width=8,command=self.bot._sync).pack(side="left",padx=6)
         tk.Label(inf,text="дефолт 400",fg="#6c7086",bg="#1e1e2e").pack(side="left")
+        tk.Label(inf,text=f"Повторов: {MAX_ROUNDS_RETRY} × {RETRY_DELAY}с",fg="#6c7086",bg="#1e1e2e").pack(side="left",padx=8)
         sf=ttk.LabelFrame(L,text="Сводка сессии",padding=6); sf.pack(fill="x",pady=4)
         self.sum={}
         for k,d in [("w","🏆 Победы: 0"),("c","💰 Валюта: 0"),("x","⚔ Spear: +0 XP"),("e","Essence: —"),
@@ -622,6 +699,8 @@ class App:
 
     def _toggle(self,s):
         self.t_menu[s].configure(state="readonly" if self.t_en[s].get() else "disabled"); self.bot._sync()
+    def show_round(self,r):
+        self.round_var.set(str(r) if r is not None else "—")
     def show_hp(self,c,m,pct):
         self.hp_lbl.configure(text=f"HP: {fmt_num(c)} / {fmt_num(m)}  ({pct:.1f}%)")
         if pct<=self.bot.hp_crit: self.crit_lbl.configure(text="[CRIT ⚠]")
