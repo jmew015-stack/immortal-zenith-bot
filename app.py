@@ -1,6 +1,6 @@
 """
-Immortal Zenith Bot — с подробными логами для диагностики.
-Атака НЕ зависит от HP. Логи показывают всё, что видит бот.
+Immortal Zenith Bot — детект Victory и кнопок по цвету.
+Исправлен парсер HP, добавлен цветовой детект экрана победы.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -20,7 +20,6 @@ REG = {
     "beasts_health": (0.02, 0.13, 0.34, 0.175),
     "focus":        (0.03, 0.38, 0.20, 0.43),
     "enemy_name":   (0.35, 0.45, 0.65, 0.49),
-    "center":       (0.30, 0.30, 0.70, 0.55),
     "list":         (0.05, 0.20, 0.95, 0.90),
 }
 TECH_Y = (0.62, 0.72)
@@ -37,28 +36,86 @@ def db():
         at TEXT, enemy TEXT, result TEXT, hp_min INT, hp_last INT, hp_max INT, loot TEXT)""")
     return con
 
-# ── Цветовой детектор HP ──────────────────────────────────────────────────────
+# ── Цветовые детекторы ────────────────────────────────────────────────────────
 def find_hp_strip(frame):
-    """Находит красную полоску HP. Возвращает (y1, y2, x1, x2) или None."""
+    """Находит красную полоску HP."""
     if frame is None: return None
     h, w = frame.shape[:2]
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    lower_red1 = np.array([0, 100, 100]); upper_red1 = np.array([10, 255, 255])
-    lower_red2 = np.array([160, 100, 100]); upper_red2 = np.array([180, 255, 255])
-    mask = cv2.bitwise_or(cv2.inRange(hsv, lower_red1, upper_red1),
-                          cv2.inRange(hsv, lower_red2, upper_red2))
-    # Ищем в нижней половине, левой части
+    mask = cv2.bitwise_or(cv2.inRange(hsv, np.array([0,100,100]), np.array([10,255,255])),
+                          cv2.inRange(hsv, np.array([160,100,100]), np.array([180,255,255])))
     search = mask[h//2:, :w//2]
     if search.size == 0: return None
     row_sums = np.sum(search, axis=1)
     if np.max(row_sums) < 50: return None
     best_row = int(np.argmax(row_sums)) + h//2
-    y1 = max(0, best_row - 25)
-    y2 = min(h, best_row + 25)
-    # Расширяем вправо на 35% ширины — захватывает цифры на белом фоне
-    x1 = 0
-    x2 = min(w, int(w * 0.55))
+    y1 = max(0, best_row - 25); y2 = min(h, best_row + 25)
+    return (y1, y2, 0, min(w, int(w*0.55)))
+
+def find_victory_modal(frame):
+    """
+    Ищет бирюзовый заголовок VICTORY!
+    Возвращает (y1, y2, x1, x2) области модалки или None.
+    """
+    if frame is None: return None
+    h, w = frame.shape[:2]
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    # Бирюзовый/teal: H=80-100, S=100+, V=50+
+    mask = cv2.inRange(hsv, np.array([80, 100, 50]), np.array([100, 255, 255]))
+    # Ищем в верхней половине (модалка обычно по центру-верх)
+    search = mask[:h//2, :]
+    if search.size == 0: return None
+    row_sums = np.sum(search, axis=1)
+    if np.max(row_sums) < 30: return None
+    # Находим верхнюю границу модалки
+    top_rows = np.where(row_sums > 30)[0]
+    if len(top_rows) == 0: return None
+    y1 = max(0, top_rows[0] - 20)
+    y2 = min(h, top_rows[-1] + 100)  # модалка продолжается вниз
+    # По X: ищем где есть бирюзовые пиксели
+    col_sums = np.sum(search[y1:y2, :], axis=0)
+    cols = np.where(col_sums > 10)[0]
+    if len(cols) == 0: return None
+    x1 = max(0, cols[0] - 50)
+    x2 = min(w, cols[-1] + 50)
     return (y1, y2, x1, x2)
+
+def find_buttons_in_modal(frame, modal):
+    """
+    Ищет зелёные (Again/Next) и тёмные (Return) кнопки в модалке.
+    Возвращает список (x, y, w, h, color_type) где color_type: 'green' или 'dark'.
+    """
+    if not modal: return []
+    y1, y2, x1, x2 = modal
+    crop = frame[y1:y2, x1:x2]
+    h, w = crop.shape[:2]
+    if h == 0 or w == 0: return []
+    
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    
+    # Зелёные кнопки (Again/Next): H=40-85, S=100+, V=50+
+    green_mask = cv2.inRange(hsv, np.array([40, 100, 50]), np.array([85, 255, 255]))
+    
+    # Тёмные кнопки (Return): V < 50
+    dark_mask = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, 50]))
+    
+    buttons = []
+    
+    # Находим зелёные кнопки
+    contours_g, _ = cv2.findContours(green_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for cnt in contours_g:
+        x, y, w, h = cv2.boundingRect(cnt)
+        if w > 30 and h > 20 and h < 100:  # фильтр по размеру кнопки
+            buttons.append((x+x1, y+y1, w, h, 'green'))
+    
+    # Находим тёмные кнопки
+    contours_d, _ = cv2.findContours(dark_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for cnt in contours_d:
+        x, y, w, h = cv2.boundingRect(cnt)
+        if w > 30 and h > 20 and h < 100:
+            buttons.append((x+x1, y+y1, w, h, 'dark'))
+    
+    return buttons
 
 # ── Парсеры ───────────────────────────────────────────────────────────────────
 def parse_number(t):
@@ -77,10 +134,18 @@ def parse_hp(line):
     a,b = line.split('/',1); c,m = parse_number(a),parse_number(b)
     return (c,m) if c>0 and m>0 else None
 
-def parse_hp_labeled(text, label):
+def parse_hp_from_ocr(text):
+    """Парсит HP из OCR текста, где HP и цифры могут быть на разных строках."""
+    # Сначала ищем строку с HP и /
     for ln in text.split('\n'):
-        if re.search(label, ln, re.I) and '/' in ln:
-            return parse_hp(ln)
+        if re.search(r'\bHP\b', ln, re.I) and '/' in ln:
+            hp = parse_hp(ln)
+            if hp: return hp
+    # Fallback: ищем любую строку с M и /
+    for ln in text.split('\n'):
+        if 'M' in ln and '/' in ln:
+            hp = parse_hp(ln)
+            if hp: return hp
     return None
 
 def tech_ok(t):
@@ -140,14 +205,12 @@ class Bot:
         self.limit_on=False; self.limit=100
         self.cur=0; self.wxp=0; self.wtype="Spear"; self.ess={}; self.man=0; self.mat=0
         self.equip=0; self.cons=0
-        # Кэш и счётчики провалов
         self.hp_region_cache = None
         self.hp_fail_count = 0
         self.hp_read_first = False
-        self.debug_logs = []  # буфер логов
+        self.debug_logs = []
 
     def log(self, msg: str):
-        """Записать отладочное сообщение."""
         ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         line = f"[{ts}] {msg}"
         self.debug_logs.append(line)
@@ -217,13 +280,6 @@ class Bot:
     def _text(self,c):
         return "\n".join(str(i[1]) for i in self._do_ocr(c) if len(i)>=2)
 
-    def _find_text(self,img,pat):
-        for it in self._do_ocr(img):
-            if len(it)>=2 and re.search(pat,str(it[1]),re.I):
-                box=it[0]; xs=[p[0] for p in box]; ys=[p[1] for p in box]
-                return (sum(xs)/4,sum(ys)/4)
-        return None
-
     def _hash(self,f):
         try:
             g=cv2.cvtColor(cv2.resize(f,(8,8)),cv2.COLOR_BGR2GRAY); return int(g.mean()*1000)
@@ -245,20 +301,20 @@ class Bot:
             self.ui.ind_act.state("ok" if ch!=self.last_hash else "bad"); self.last_hash=ch
             now=time.time()
 
-            # 1) Проверка экранов (независимо от HP)
+            # 1) Проверка экранов
             if now-self.last_screen>0.6:
                 self.last_screen=now
                 if self._handle_results(frame): continue
 
-            # 2) Восстановление (если активно)
+            # 2) Восстановление
             if self.recovery: self._recovery_step(frame); continue
 
-            # 3) Чтение HP — параллельно, НЕ блокирует атаку
+            # 3) HP
             if now-self.last_hp>1.2:
                 self.last_hp=now
                 self._read_hp(frame)
 
-            # 4) АТАКА — всегда, независимо от HP
+            # 4) Атака
             if now-self.last_action>=self.interval:
                 self._act(frame)
                 self.last_action=now
@@ -267,18 +323,15 @@ class Bot:
             time.sleep(0.01)
 
     def _read_hp(self,frame):
-        """Читает HP. Атака не зависит от результата."""
-        # Если кэш есть — используем, но проверяем валидность
         if self.hp_region_cache:
             y1, y2, x1, x2 = self.hp_region_cache
-            # Проверяем, что кэш ещё в пределах кадра
             if y2 > self._H or x2 > self._W:
-                self.log(f"Кэш HP вне кадра ({y2}>{self._H} или {x2}>{self._W}) — сброс")
+                self.log(f"Кэш HP вне кадра — сброс")
                 self.hp_region_cache = None
             else:
                 hp_crop = frame[y1:y2, x1:x2]
                 txt = self._text(hp_crop)
-                hp = parse_hp_labeled(txt, r'\bHP\b')
+                hp = parse_hp_from_ocr(txt)
                 if hp:
                     self._apply_hp(hp)
                     self.hp_fail_count = 0
@@ -287,31 +340,25 @@ class Bot:
                     self.hp_fail_count += 1
                     self.log(f"HP из кэша не найден (попытка {self.hp_fail_count}/3). OCR: '{txt[:80]}'")
                     if self.hp_fail_count >= 3:
-                        self.log("Слишком много провалов — сбрасываю кэш и ищу заново")
+                        self.log("Сброс кэша HP")
                         self.hp_region_cache = None
                         self.hp_fail_count = 0
 
-        # Первый раз или после сброса — ищем по цвету
         region = find_hp_strip(frame)
         if not region:
-            self.log("Красная полоска HP не найдена по цвету")
+            self.log("Красная полоска HP не найдена")
             return
         y1, y2, x1, x2 = region
-        self.log(f"HP-полоска найдена: y={y1}-{y2}, x={x1}-{x2} (кадр {self._W}x{self._H})")
+        self.log(f"HP-полоска найдена: y={y1}-{y2}, x={x1}-{x2}")
         self.hp_region_cache = region
         hp_crop = frame[y1:y2, x1:x2]
         txt = self._text(hp_crop)
         self.log(f"OCR HP: '{txt[:100]}'")
-        hp = parse_hp_labeled(txt, r'\bHP\b')
-        if not hp:
-            for ln in txt.split('\n'):
-                if 'M' in ln and '/' in ln:
-                    hp = parse_hp(ln)
-                    if hp: break
+        hp = parse_hp_from_ocr(txt)
         if hp:
             self._apply_hp(hp)
         else:
-            self.log("Не удалось распарсить HP из текста")
+            self.log("Не удалось распарсить HP")
 
     def _apply_hp(self, hp):
         self.hp_read_first = True
@@ -319,58 +366,86 @@ class Bot:
         if self.hp_min == 0 or hp[0] < self.hp_min: self.hp_min = hp[0]
         self.hp_last = hp[0]
         pct = hp[0]/hp[1]*100 if hp[1] else 0
-        self.log(f"HP применён: {fmt_num(hp[0])} / {fmt_num(hp[1])} ({pct:.1f}%)")
+        self.log(f"HP: {fmt_num(hp[0])} / {fmt_num(hp[1])} ({pct:.1f}%)")
         self.ui.root.after(0, self.ui.show_hp, hp[0], hp[1], pct)
         if pct <= self.hp_crit and not self.critical:
             self.critical = True
-            self.log(f"КРИТИЧЕСКИЙ HP: {pct:.1f}% <= {self.hp_crit}%")
-            self.ui.root.after(0, lambda: self.ui.feed_add("Критический HP зафиксирован"))
+            self.log(f"КРИТИЧЕСКИЙ HP: {pct:.1f}%")
+            self.ui.root.after(0, lambda: self.ui.feed_add("Критический HP"))
 
     def _handle_results(self,frame):
-        crop=crop_rel(frame,REG["center"]); txt=self._text(crop)
-        if re.search(r'Victory',txt,re.I):
-            if not self.seen_victory and time.time()-self.last_victory>2:
-                self.seen_victory=True; self.last_victory=time.time(); self.victory_stuck=time.time()
-                self.wins+=1; self.ui.root.after(0,self.ui.update_wins,self.wins)
-                self.log(f"ПОБЕДА #{self.wins}")
-                self._record_loot(frame)
-            if self.limit_on and self.wins>=self.limit:
-                self.log(f"Лимит {self.limit} достигнут — стоп")
-                self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Лимит побед — стоп")); return True
-            if not self.critical:
-                pos=self._find_text(crop,r'\bAgain\b')
-                if pos:
-                    self.log(f"Клик Again на ({pos[0]:.0f},{pos[1]:.0f})")
-                    self.click(self._hwnd,*self._abs(pos)); time.sleep(1.0); self.seen_victory=False; return True
-                else:
-                    self.log("Кнопка Again НЕ найдена на Victory")
-            else:
-                pos=self._find_text(crop,r'\bReturn\b')
-                if pos:
-                    self.log(f"Клик Return на ({pos[0]:.0f},{pos[1]:.0f})")
-                    self.click(self._hwnd,*self._abs(pos)); self._start_recovery(); self.seen_victory=False; return True
-                else:
-                    self.log("Кнопка Return НЕ найдена на Victory")
+        # Ищем модалку Victory по бирюзовому цвету
+        modal = find_victory_modal(frame)
+        if not modal:
+            # Проверяем поражение (тёмный экран с текстом)
+            return False
+        
+        y1, y2, x1, x2 = modal
+        modal_crop = frame[y1:y2, x1:x2]
+        txt = self._text(modal_crop)
+        self.log(f"Модалка найдена: y={y1}-{y2}, x={x1}-{x2}. OCR: '{txt[:100]}'")
+        
+        if not re.search(r'Victory', txt, re.I):
+            # Возможно поражение
+            if re.search(r'Defeat|You Died', txt, re.I):
+                self.log("ПОРАЖЕНИЕ")
+                self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Поражение")); return True
+            return False
+        
+        # Victory найден
+        if not self.seen_victory and time.time()-self.last_victory>2:
+            self.seen_victory=True; self.last_victory=time.time(); self.victory_stuck=time.time()
+            self.wins+=1; self.ui.root.after(0,self.ui.update_wins,self.wins)
+            self.log(f"ПОБЕДА #{self.wins}")
+            self._record_loot(frame)
+        
+        if self.limit_on and self.wins>=self.limit:
+            self.log(f"Лимит {self.limit} достигнут")
+            self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Лимит")); return True
+        
+        # Ищем кнопки в модалке
+        buttons = find_buttons_in_modal(frame, modal)
+        self.log(f"Найдено кнопок: {len(buttons)}")
+        
+        again_btn = None
+        return_btn = None
+        next_btn = None
+        
+        for bx, by, bw, bh, btype in buttons:
+            # OCR кнопки
+            btn_crop = frame[by:by+bh, bx:bx+bw]
+            btn_txt = self._text(btn_crop).strip().lower()
+            self.log(f"Кнопка ({bx},{by}) {btype}: '{btn_txt}'")
+            
+            if 'again' in btn_txt and btype == 'green':
+                again_btn = (bx+bw/2, by+bh/2)
+            elif 'next' in btn_txt and btype == 'green':
+                next_btn = (bx+bw/2, by+bh/2)
+            elif 'return' in btn_txt:
+                return_btn = (bx+bw/2, by+bh/2)
+        
+        if not self.critical and again_btn:
+            self.log(f"Клик Again на {again_btn}")
+            self.click(self._hwnd, *again_btn)
+            time.sleep(1.0); self.seen_victory=False; return True
+        elif self.critical and return_btn:
+            self.log(f"Клик Return на {return_btn}")
+            self.click(self._hwnd, *return_btn)
+            self._start_recovery(); self.seen_victory=False; return True
+        else:
+            self.log(f"Нужные кнопки не найдены. Again={again_btn}, Return={return_btn}, Critical={self.critical}")
             if time.time()-self.victory_stuck>6:
-                self.log("Victory застрял >6 сек — пауза")
+                self.log("Victory застрял >6 сек")
                 self.ui.root.after(0,lambda:self.ui.feed_add("Не могу найти кнопку — пауза"))
                 self.pause()
             return True
-        if re.search(r'Defeat|You Died',txt,re.I):
-            self.log("ПОРАЖЕНИЕ — стоп")
-            self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Поражение — стоп")); return True
-        return False
-
-    def _abs(self,pos):
-        ox=int(REG["center"][0]*self._W); oy=int(REG["center"][1]*self._H)
-        return (ox+pos[0], oy+pos[1])
 
     def _start_recovery(self):
         self.recovery=True; self.rec_start=time.time(); self.rec_hp=self.hp_last
         target=self.hp_max*self.hp_target/100 if self.hp_max else 0
         need=max(0,target-self.rec_hp)
         self.rec_dur=(need/self.hp_rate if self.hp_rate>0 else 0) or 0.1
-        self.log(f"Реген: hp_last={fmt_num(self.rec_hp)}, target={fmt_num(target)}, время={self.rec_dur:.0f}с")
+        self.log(f"Реген: {fmt_num(self.rec_hp)} → {fmt_num(target)}, время={self.rec_dur:.0f}с")
         self.ui.root.after(0,lambda:self.ui.status.set("Восстановление HP"))
 
     def _recovery_step(self,frame):
@@ -379,9 +454,9 @@ class Bot:
         self.ui.root.after(0,self.ui.show_regen,est,self.hp_max,max(0,rem))
         if rem>0: time.sleep(0.3); return
         txt=self._text(crop_rel(frame,REG["beasts_health"]))
-        hp=parse_hp_labeled(txt,r'\bHealth\b')
+        hp=parse_hp_from_ocr(txt)
         if not hp:
-            self.log(f"Health не найден после таймера. OCR: '{txt[:80]}'")
+            self.log(f"Health не найден. OCR: '{txt[:80]}'")
             time.sleep(1.0); return
         target=hp[1]*self.hp_target/100
         if hp[0]>=target:
@@ -390,13 +465,13 @@ class Bot:
                 self.recovery=False; self.critical=False
                 self.ui.root.after(0,lambda:self.ui.status.set("Работает"))
         else:
-            self.log(f"HP ещё не готов: {fmt_num(hp[0])} < {fmt_num(target)} — пересчёт")
+            self.log(f"HP ещё не готов: {fmt_num(hp[0])} < {fmt_num(target)}")
             self.rec_start=time.time(); self.rec_hp=hp[0]
             self.rec_dur=max(0.5,(target-hp[0])/self.hp_rate if self.hp_rate>0 else 0.5)
 
     def _find_and_challenge(self,frame):
         if not self.saved_enemy:
-            self.log("Имя противника не сохранено — пропускаю поиск")
+            self.log("Имя противника не сохранено")
             return True
         crop=crop_rel(frame,REG["list"]); items=self._do_ocr(crop)
         skip=re.compile(r'Challenge|Drops|Tier|Health|Energy|Stamina|Realm|Suggestion|All types|All elements|Combat Log|Back|Solo|Bonus|left',re.I)
@@ -409,72 +484,59 @@ class Bot:
             if r>=0.75:
                 box=it[0]; cx=sum(p[0] for p in box)/4; cy=sum(p[1] for p in box)/4
                 cands.append((cx,cy,r,txt))
-        self.log(f"Поиск '{self.saved_enemy}': найдено {len(cands)} кандидатов")
+        self.log(f"Поиск '{self.saved_enemy}': найдено {len(cands)}")
         if len(cands)==0: self._scroll(frame); return False
         if len(cands)>1:
             self.log(f"Несколько совпадений: {[c[3] for c in cands]}")
-            self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Неоднозначный поиск — стоп")); return False
+            self.stop(); self.ui.root.after(0,lambda:self.ui.feed_add("Неоднозначный поиск")); return False
         cx,cy,_,name=cands[0]
         ox=int(REG["list"][0]*self._W); oy=int(REG["list"][1]*self._H)
-        self.log(f"Клик Challenge под '{name}' на ({ox+cx:.0f},{oy+cy+self._H*0.06:.0f})")
+        self.log(f"Клик Challenge под '{name}'")
         self.click(self._hwnd, ox+cx, oy+cy+self._H*0.06)
         time.sleep(1.0); return True
 
     def _scroll(self,frame):
-        self.log("Прокрутка списка вниз")
+        self.log("Прокрутка вниз")
         sx,sy=win32gui.ClientToScreen(self._hwnd,(int(self._W*0.5),int(self._H*0.6)))
         ctypes.windll.user32.SetCursorPos(sx,sy)
         pydirectinput.scroll(-3, x=sx, y=sy); time.sleep(0.5)
 
     def _act(self,frame):
-        """Атака. Работает ВСЕГДА, независимо от HP."""
-        # Сохраняем имя противника (один раз)
         if self.saved_enemy is None:
             nm=self._text(crop_rel(frame,REG["enemy_name"])).split('\n')
             nm=[x for x in nm if x.strip() and not re.search(r'\d',x)]
             if nm:
                 self.saved_enemy=nm[0].strip()
-                self.log(f"Противник сохранён: '{self.saved_enemy}'")
+                self.log(f"Противник: '{self.saved_enemy}'")
 
-        # 1) Focus
         if self.use_focus:
             t=self._text(crop_rel(frame,REG["focus"]))
             ready = focus_ready(t) if t else False
-            self.log(f"Focus OCR: '{t[:60]}' → готов={ready}")
+            self.log(f"Focus: '{t[:60]}' → {ready}")
             if t and ready:
-                self.log(">>> Нажата F (Focus)")
-                pydirectinput.press("f")
-                time.sleep(self.interval)
-                return
+                self.log(">>> F")
+                pydirectinput.press("f"); time.sleep(self.interval); return
 
-        # 2) Техники
         en=[s for s in self.slots if s['enabled']]
         if en:
             used = False
             if self.mode in ("A","C"):
                 for s in en:
                     ok = self._tech_ok(frame,s['slot'])
-                    self.log(f"Техника {s['slot']}: доступна={ok}")
+                    self.log(f"Техника {s['slot']}: {ok}")
                     if ok:
-                        self.log(f">>> Нажата {s['slot']}")
-                        pydirectinput.press(str(s['slot']))
-                        time.sleep(self.interval)
-                        used = True
-                        break
+                        self.log(f">>> {s['slot']}")
+                        pydirectinput.press(str(s['slot'])); time.sleep(self.interval); used=True; break
             elif self.mode=="B":
                 i=self.ui.seq%len(en); s=en[i]
                 ok = self._tech_ok(frame,s['slot'])
-                self.log(f"Техника {s['slot']} (очередь): доступна={ok}")
+                self.log(f"Техника {s['slot']} (B): {ok}")
                 if ok:
-                    self.log(f">>> Нажата {s['slot']} (ротация B)")
-                    pydirectinput.press(str(s['slot']))
-                    self.ui.seq=(i+1)%len(en)
-                    time.sleep(self.interval)
-                    used = True
+                    self.log(f">>> {s['slot']} (B)")
+                    pydirectinput.press(str(s['slot'])); self.ui.seq=(i+1)%len(en); time.sleep(self.interval); used=True
             if used: return
 
-        # 3) Обычная атака
-        self.log(">>> Нажата A")
+        self.log(">>> A")
         pydirectinput.press("a")
 
     def _tech_ok(self,frame,slot):
@@ -483,10 +545,19 @@ class Bot:
         if x2 > self._W: x2 = self._W
         c=frame[int(TECH_Y[0]*self._H):int(TECH_Y[1]*self._H),x1:x2]
         t=self._text(c)
+        self.log(f"Техника {slot} OCR: '{t[:60]}'")
         return tech_ok(t) if t else False
 
     def _record_loot(self,frame):
-        crop=crop_rel(frame,REG["center"]); items=self._do_ocr(crop); loot=[]
+        # Ищем модалку и берём область наград
+        modal = find_victory_modal(frame)
+        if not modal: return
+        y1, y2, x1, x2 = modal
+        # Область наград — середина модалки (ниже заголовка, выше кнопок)
+        loot_y1 = y1 + int((y2-y1)*0.3)
+        loot_y2 = y2 - int((y2-y1)*0.25)
+        loot_crop = frame[loot_y1:loot_y2, x1:x2]
+        items=self._do_ocr(loot_crop); loot=[]
         skip_words = {"materials","mastery","victory!","again","next","return",
                       "art mastery","essence found","part manual found",
                       "equipment","consumables","hide log","battle log","foes",
@@ -595,7 +666,6 @@ class App:
         self.regen_lbl=tk.Label(hf,text="Время до цели: —",fg="#cdd6f4",bg="#1e1e2e"); self.regen_lbl.pack(anchor="w")
         self.calc_lbl=tk.Label(hf,text="Расчётное HP: —",fg="#a6e3a1",bg="#1e1e2e"); self.calc_lbl.pack(anchor="w")
 
-        # Лента логов (отладка)
         lf2=ttk.LabelFrame(R,text="Логи (отладка)",padding=6); lf2.pack(fill="both",expand=True,pady=4)
         self.feed=scrolledtext.ScrolledText(lf2,height=12,bg="#11111b",fg="#cdd6f4",font=("Consolas",9))
         self.feed.pack(fill="both",expand=True)
@@ -627,7 +697,6 @@ class App:
         self.sum["m"].configure(text=f"Manuals {b.man}"); self.sum["ma"].configure(text=f"Materials {b.mat}")
         self.sum["eq"].configure(text=f"Equipment {b.equip}"); self.sum["co"].configure(text=f"Consumables {b.cons}")
     def refresh_loot(self):
-        # Логи не перезаписываем, только добавляем
         pass
     def feed_add(self,t):
         self.feed.configure(state="normal")
@@ -642,8 +711,7 @@ class App:
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         messagebox.showinfo("Логи скопированы",
-            f"Скопировано {len(self.bot.debug_logs)} строк в буфер обмена.\n\n"
-            "Вставь их мне (Ctrl+V в чат) — я проанализирую.")
+            f"Скопировано {len(self.bot.debug_logs)} строк.\n\nВставь их мне (Ctrl+V).")
     def clear_feed(self):
         self.feed.configure(state="normal")
         self.feed.delete("1.0","end")
