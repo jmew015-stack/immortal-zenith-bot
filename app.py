@@ -1,5 +1,5 @@
 """
-Immortal Zenith Bot — гибридная система: UIA (прямое чтение DOM) + OCR fallback.
+Immortal Zenith Bot — UIA для раундов, Victory и кнопок.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -68,31 +68,31 @@ def find_hp_strip(frame):
 def normalize_ocr(s):
     return s.upper().replace('I','1').replace('l','1').replace('O','0').replace('S','5').replace('B','8').replace('Z','2').replace('G','6').replace('T','7')
 
-def _search_round_in_tree(control, depth=0, max_depth=15):
-    """Рекурсивный обход UIA-дерева в поиске элемента с 'ROUND'."""
+def _search_in_tree(control, search_text, depth=0, max_depth=15):
+    """Рекурсивный обход UIA-дерева в поиске элемента с текстом."""
     if depth > max_depth: return None
     try:
         name = control.Name or ''
-        if 'ROUND' in name.upper():
+        if search_text.upper() in name.upper():
             return name
     except Exception:
         pass
     try:
         for child in control.GetChildren():
-            result = _search_round_in_tree(child, depth+1, max_depth)
+            result = _search_in_tree(child, search_text, depth+1, max_depth)
             if result: return result
     except Exception:
         pass
     return None
 
 def find_round_via_uia(hwnd):
-    """Читает раунд напрямую из DOM через UI Automation. Без OCR."""
+    """Читает раунд через UIA."""
     if not HAS_UIA or not hwnd: return None
     try:
         auto.SetGlobalSearchTimeout(0.5)
         win = auto.ControlFromHandle(hwnd)
         if not win: return None
-        text = _search_round_in_tree(win)
+        text = _search_in_tree(win, 'ROUND')
         if not text: return None
         m = re.search(r'ROUND\s*[:·]?\s*(\d+)', text.upper())
         if m:
@@ -101,6 +101,30 @@ def find_round_via_uia(hwnd):
         return None
     except Exception:
         return None
+
+def find_victory_via_uia(hwnd):
+    """Ищет текст 'Victory' через UIA. Возвращает True если найдено."""
+    if not HAS_UIA or not hwnd: return False
+    try:
+        auto.SetGlobalSearchTimeout(0.3)
+        win = auto.ControlFromHandle(hwnd)
+        if not win: return False
+        text = _search_in_tree(win, 'VICTORY')
+        return text is not None
+    except Exception:
+        return False
+
+def find_button_via_uia(hwnd, button_text):
+    """Ищет кнопку через UIA. Возвращает True если найдено."""
+    if not HAS_UIA or not hwnd: return False
+    try:
+        auto.SetGlobalSearchTimeout(0.3)
+        win = auto.ControlFromHandle(hwnd)
+        if not win: return False
+        text = _search_in_tree(win, button_text)
+        return text is not None
+    except Exception:
+        return False
 
 def find_round_number(frame, ocr_func, hwnd=None):
     """Гибрид: UIA приоритет, OCR fallback."""
@@ -286,7 +310,7 @@ class Bot:
         self.log("=== Сессия остановлена ===")
 
     def test_round(self):
-        """Тест: показывает результат UIA и OCR отдельно."""
+        """Тест: UIA + OCR + проверка Victory/кнопок."""
         h=self.hwnd()
         if not h or not self.active():
             self.log("ТЕСТ: окно игры не активно"); return
@@ -296,15 +320,20 @@ class Bot:
         self._H,self._W=frame.shape[:2]
         self.log(f"=== ДИАГНОСТИКА ===")
         self.log(f"Размер кадра: {self._W}x{self._H}")
-        rx1, ry1 = int(ROUND_BAND[0]*self._W), int(ROUND_BAND[1]*self._H)
-        rx2, ry2 = int(ROUND_BAND[2]*self._W), int(ROUND_BAND[3]*self._H)
-        self.log(f"Область раунда: x={rx1}-{rx2}, y={ry1}-{ry2}")
-        # UIA
+        # UIA раунд
         r_uia = find_round_via_uia(h)
-        self.log(f"UIA-метод: {r_uia if r_uia is not None else 'не сработал'}")
-        # OCR
+        self.log(f"UIA раунд: {r_uia if r_uia is not None else 'не найдено'}")
+        # UIA Victory
+        victory_uia = find_victory_via_uia(h)
+        self.log(f"UIA Victory: {'найден' if victory_uia else 'не найден'}")
+        # UIA кнопки
+        again_uia = find_button_via_uia(h, 'Again')
+        return_uia = find_button_via_uia(h, 'Return')
+        self.log(f"UIA Again: {'найден' if again_uia else 'не найден'}")
+        self.log(f"UIA Return: {'найден' if return_uia else 'не найден'}")
+        # OCR раунд
         r_ocr = find_round_number(frame, self._do_ocr_big, None)
-        self.log(f"OCR-метод: {r_ocr if r_ocr is not None else 'не сработал'}")
+        self.log(f"OCR раунд: {r_ocr if r_ocr is not None else 'не найден'}")
         # Итог
         r = r_uia if r_uia is not None else r_ocr
         if r is None:
@@ -313,16 +342,6 @@ class Bot:
             self.log(f"Итог: раунд = {r}")
             self.current_round = r
             self.ui.root.after(0, self.ui.show_round, r)
-        # Сырой OCR
-        crop_round = crop_rel(frame, ROUND_BAND)
-        gray = cv2.cvtColor(crop_round, cv2.COLOR_BGR2GRAY)
-        thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
-        big = cv2.resize(thresh, (thresh.shape[1]*3, thresh.shape[0]*3), interpolation=cv2.INTER_CUBIC)
-        kernel = np.ones((2,2), np.uint8)
-        big = cv2.morphologyEx(big, cv2.MORPH_CLOSE, kernel)
-        items_round = self._do_ocr(big)
-        raw_text_round = "\n".join([str(it[1]) for it in items_round if len(it)>=2])
-        self.log(f"Сырой OCR: '{raw_text_round[:100]}'")
         # HP
         hp_region = find_hp_strip(frame)
         if hp_region:
@@ -391,11 +410,26 @@ class Bot:
         except Exception: return 0
 
     def _check_victory_or_defeat(self, frame):
+        """Проверка Victory/Defeat: UIA приоритет, OCR fallback."""
+        # UIA
+        if self._hwnd:
+            if find_victory_via_uia(self._hwnd):
+                self.log("UIA: Victory обнаружен")
+                return 'victory'
+        # OCR fallback
         crop = crop_rel(frame, REG["rewards"])
         txt = self._text(crop)
         if re.search(r'Defeat|You Died', txt, re.I): return 'defeat'
         if is_rewards_screen(txt): return 'victory'
         return None
+
+    def _check_buttons_via_uia(self):
+        """Проверяет кнопки Again/Return через UIA."""
+        if not self._hwnd: return None, None
+        again = find_button_via_uia(self._hwnd, 'Again')
+        ret = find_button_via_uia(self._hwnd, 'Return')
+        self.log(f"UIA кнопки: Again={'✓' if again else '✗'}, Return={'✓' if ret else '✗'}")
+        return again, ret
 
     def loop(self):
         self.log(f"Цикл запущен. Режим: {self.mode}")
@@ -472,6 +506,11 @@ class Bot:
     def _press_and_verify(self, key, label=""):
         prev = self.current_round
         for attempt in range(MAX_RETRY):
+            # ПЕРЕД каждым действием проверяем Victory через UIA
+            if self._hwnd and find_victory_via_uia(self._hwnd):
+                self.log(f"UIA: Victory обнаружен перед действием {key} (попытка {attempt+1})")
+                return ('victory',)
+            
             if key == 'A':
                 pydirectinput.press('a')
             elif key == 'F':
@@ -572,6 +611,27 @@ class Bot:
         self.stop()
 
     def _handle_victory_screen(self, frame):
+        # Проверяем кнопки через UIA
+        again_uia, ret_uia = self._check_buttons_via_uia()
+        
+        # Если UIA нашёл кнопки — используем их
+        if again_uia and not self.critical:
+            self.log("UIA: кликаю Again (координаты по умолчанию)")
+            # Координаты по умолчанию (центр нижней части экрана)
+            cx = int(self._W * 0.45)
+            cy = int(self._H * 0.65)
+            self.click(self._hwnd, cx, cy)
+            self._after_again()
+            return True
+        if ret_uia and self.critical:
+            self.log("UIA: кликаю Return (координаты по умолчанию)")
+            cx = int(self._W * 0.55)
+            cy = int(self._H * 0.65)
+            self.click(self._hwnd, cx, cy)
+            self._after_return()
+            return True
+        
+        # Fallback: OCR + цветовой детект
         if self.cached_again and not self.critical:
             self.click(self._hwnd, *self.cached_again); self._after_again(); return True
         if self.cached_return and self.critical:
