@@ -1,5 +1,5 @@
 """
-Immortal Zenith Bot — UIA для раундов, Victory и кнопок.
+Immortal Zenith Bot — UIA для раундов, Victory, кнопок и HP.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -68,6 +68,69 @@ def find_hp_strip(frame):
 def normalize_ocr(s):
     return s.upper().replace('I','1').replace('l','1').replace('O','0').replace('S','5').replace('B','8').replace('Z','2').replace('G','6').replace('T','7')
 
+def _get_all_text_elements(control, depth=0, max_depth=20):
+    """Рекурсивно собирает все текстовые элементы UIA-дерева."""
+    elements = []
+    if depth > max_depth: return elements
+    try:
+        name = control.Name or ''
+        if name.strip():
+            elements.append(name)
+    except Exception:
+        pass
+    try:
+        for child in control.GetChildren():
+            elements.extend(_get_all_text_elements(child, depth+1, max_depth))
+    except Exception:
+        pass
+    return elements
+
+def _find_hp_near_text(hwnd, anchor_text):
+    """Ищет HP рядом с указанным текстом (EWM или имя противника)."""
+    if not HAS_UIA or not hwnd: return None
+    try:
+        auto.SetGlobalSearchTimeout(0.5)
+        win = auto.ControlFromHandle(hwnd)
+        if not win: return None
+        # Собираем все текстовые элементы
+        all_text = _get_all_text_elements(win)
+        # Ищем anchor_text
+        anchor_idx = None
+        for i, txt in enumerate(all_text):
+            if anchor_text.upper() in txt.upper():
+                anchor_idx = i
+                break
+        if anchor_idx is None: return None
+        # Ищем HP в следующих 10 элементах
+        for i in range(anchor_idx+1, min(anchor_idx+10, len(all_text))):
+            txt = all_text[i]
+            if 'HP' in txt.upper() and '/' in txt:
+                # Парсим HP
+                m = re.search(r'([0-9]+[.,]?[0-9]*)\s*([KkMm])?\s*/\s*([0-9]+[.,]?[0-9]*)\s*([KkMm])?', txt)
+                if m:
+                    current = float(m.group(1).replace(',', '.'))
+                    if m.group(2) and m.group(2).upper() == 'M': current *= 1_000_000
+                    elif m.group(2) and m.group(2).upper() == 'K': current *= 1_000
+                    maximum = float(m.group(3).replace(',', '.'))
+                    if m.group(4) and m.group(4).upper() == 'M': maximum *= 1_000_000
+                    elif m.group(4) and m.group(4).upper() == 'K': maximum *= 1_000
+                    return (current, maximum)
+        return None
+    except Exception:
+        return None
+
+def find_player_hp_via_uia(hwnd):
+    """Ищет HP персонажа (рядом с EWM)."""
+    return _find_hp_near_text(hwnd, 'EWM')
+
+def find_enemy_hp_via_uia(hwnd):
+    """Ищет HP противника (рядом с Foes или именем)."""
+    # Сначала пробуем Foes
+    hp = _find_hp_near_text(hwnd, 'FOES')
+    if hp: return hp
+    # Если не нашли, пробуем TARGET
+    return _find_hp_near_text(hwnd, 'TARGET')
+
 def _search_in_tree(control, search_text, depth=0, max_depth=15):
     """Рекурсивный обход UIA-дерева в поиске элемента с текстом."""
     if depth > max_depth: return None
@@ -103,7 +166,7 @@ def find_round_via_uia(hwnd):
         return None
 
 def find_victory_via_uia(hwnd):
-    """Ищет текст 'Victory' через UIA. Возвращает True если найдено."""
+    """Ищет текст 'Victory' через UIA."""
     if not HAS_UIA or not hwnd: return False
     try:
         auto.SetGlobalSearchTimeout(0.3)
@@ -115,7 +178,7 @@ def find_victory_via_uia(hwnd):
         return False
 
 def find_button_via_uia(hwnd, button_text):
-    """Ищет кнопку через UIA. Возвращает True если найдено."""
+    """Ищет кнопку через UIA."""
     if not HAS_UIA or not hwnd: return False
     try:
         auto.SetGlobalSearchTimeout(0.3)
@@ -310,7 +373,7 @@ class Bot:
         self.log("=== Сессия остановлена ===")
 
     def test_round(self):
-        """Тест: UIA + OCR + проверка Victory/кнопок."""
+        """Тест: UIA для раунда, Victory, кнопок и HP."""
         h=self.hwnd()
         if not h or not self.active():
             self.log("ТЕСТ: окно игры не активно"); return
@@ -331,6 +394,18 @@ class Bot:
         return_uia = find_button_via_uia(h, 'Return')
         self.log(f"UIA Again: {'найден' if again_uia else 'не найден'}")
         self.log(f"UIA Return: {'найден' if return_uia else 'не найден'}")
+        # UIA HP персонажа
+        player_hp = find_player_hp_via_uia(h)
+        if player_hp:
+            self.log(f"UIA HP персонажа: {fmt_num(player_hp[0])} / {fmt_num(player_hp[1])}")
+        else:
+            self.log(f"UIA HP персонажа: не найдено")
+        # UIA HP противника
+        enemy_hp = find_enemy_hp_via_uia(h)
+        if enemy_hp:
+            self.log(f"UIA HP противника: {fmt_num(enemy_hp[0])} / {fmt_num(enemy_hp[1])}")
+        else:
+            self.log(f"UIA HP противника: не найдено")
         # OCR раунд
         r_ocr = find_round_number(frame, self._do_ocr_big, None)
         self.log(f"OCR раунд: {r_ocr if r_ocr is not None else 'не найден'}")
@@ -342,7 +417,7 @@ class Bot:
             self.log(f"Итог: раунд = {r}")
             self.current_round = r
             self.ui.root.after(0, self.ui.show_round, r)
-        # HP
+        # OCR HP
         hp_region = find_hp_strip(frame)
         if hp_region:
             y1,y2,x1,x2 = hp_region
@@ -350,9 +425,9 @@ class Bot:
             hp_txt = self._text(hp_crop)
             hp = parse_hp_from_ocr(hp_txt)
             if hp:
-                self.log(f"HP = {fmt_num(hp[0])} / {fmt_num(hp[1])} ({hp[0]/hp[1]*100:.1f}%)")
+                self.log(f"OCR HP = {fmt_num(hp[0])} / {fmt_num(hp[1])} ({hp[0]/hp[1]*100:.1f}%)")
             else:
-                self.log(f"HP не распознан")
+                self.log(f"OCR HP не распознан")
         else:
             self.log(f"Красная полоска HP не найдена")
         self.log(f"=== КОНЕЦ ===")
@@ -411,12 +486,10 @@ class Bot:
 
     def _check_victory_or_defeat(self, frame):
         """Проверка Victory/Defeat: UIA приоритет, OCR fallback."""
-        # UIA
         if self._hwnd:
             if find_victory_via_uia(self._hwnd):
                 self.log("UIA: Victory обнаружен")
                 return 'victory'
-        # OCR fallback
         crop = crop_rel(frame, REG["rewards"])
         txt = self._text(crop)
         if re.search(r'Defeat|You Died', txt, re.I): return 'defeat'
@@ -463,6 +536,7 @@ class Bot:
                 else:
                     self.log("Раунд не определён, жду..."); time.sleep(0.3); continue
 
+            # HP: UIA приоритет, OCR fallback
             if time.time()-self.last_hp>1.2:
                 self.last_hp=time.time()
                 if not self._read_hp(frame):
@@ -506,11 +580,9 @@ class Bot:
     def _press_and_verify(self, key, label=""):
         prev = self.current_round
         for attempt in range(MAX_RETRY):
-            # ПЕРЕД каждым действием проверяем Victory через UIA
             if self._hwnd and find_victory_via_uia(self._hwnd):
                 self.log(f"UIA: Victory обнаружен перед действием {key} (попытка {attempt+1})")
                 return ('victory',)
-            
             if key == 'A':
                 pydirectinput.press('a')
             elif key == 'F':
@@ -611,13 +683,9 @@ class Bot:
         self.stop()
 
     def _handle_victory_screen(self, frame):
-        # Проверяем кнопки через UIA
         again_uia, ret_uia = self._check_buttons_via_uia()
-        
-        # Если UIA нашёл кнопки — используем их
         if again_uia and not self.critical:
             self.log("UIA: кликаю Again (координаты по умолчанию)")
-            # Координаты по умолчанию (центр нижней части экрана)
             cx = int(self._W * 0.45)
             cy = int(self._H * 0.65)
             self.click(self._hwnd, cx, cy)
@@ -630,8 +698,6 @@ class Bot:
             self.click(self._hwnd, cx, cy)
             self._after_return()
             return True
-        
-        # Fallback: OCR + цветовой детект
         if self.cached_again and not self.critical:
             self.click(self._hwnd, *self.cached_again); self._after_again(); return True
         if self.cached_return and self.critical:
@@ -668,6 +734,15 @@ class Bot:
         self._start_recovery()
 
     def _read_hp(self,frame):
+        """Читает HP: UIA приоритет, OCR fallback."""
+        # UIA
+        if self._hwnd:
+            hp = find_player_hp_via_uia(self._hwnd)
+            if hp:
+                self.log(f"UIA HP: {fmt_num(hp[0])} / {fmt_num(hp[1])}")
+                self._apply_hp(hp)
+                return True
+        # OCR fallback
         if self.hp_region_cache:
             y1,y2,x1,x2=self.hp_region_cache
             if y2>self._H or x2>self._W:
