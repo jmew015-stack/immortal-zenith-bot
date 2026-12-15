@@ -1,14 +1,13 @@
 """
-Immortal Zenith Bot — режим A: последовательная ротация с откатом к A.
-Главная логика — счётчик раундов. Внутри повторов проверяется Victory/Defeat (Н2).
-Расширенная кнопка Тест: показывает координаты областей OCR раунда и HP.
+Immortal Zenith Bot — режим A + отслеживание клавиш A и R (ульт).
+При нажатии A или R бот фиксирует раунд и ждёт его смены.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, scrolledtext
 from datetime import datetime
 from pathlib import Path
-import cv2, mss, numpy as np, pydirectinput, win32gui
+import cv2, mss, numpy as np, pydirectinput, win32gui, win32api, win32con
 from rapidocr_onnxruntime import RapidOCR
 
 pydirectinput.PAUSE = 0.02
@@ -36,6 +35,11 @@ BTN_ZONES = [
 MAX_RETRY = 5
 RETRY_DELAY = 0.2
 ANIM_WAIT = 0.5
+ROUND_WAIT_TIMEOUT = 5.0  # таймаут ожидания смены раунда после ручного действия
+
+# Клавиши для отслеживания ручных действий
+KEY_A = ord('A')
+KEY_R = ord('R')  # клавиша "ульт" (поменяй, если у тебя другая)
 
 def crop_rel(frame, rel):
     h, w = frame.shape[:2]
@@ -210,6 +214,11 @@ class Bot:
         self.current_round=None
         self.rot_index=0
         self.debug_logs=[]
+        # ── НОВОЕ: отслеживание ручных действий ──
+        self.user_action_pending = False
+        self.user_action_key = None
+        self.last_key_a_state = False
+        self.last_key_r_state = False
 
     def log(self,msg):
         line=f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] {msg}"
@@ -223,6 +232,8 @@ class Bot:
         self.cached_again=None; self.cached_return=None
         self.battle_ended=False; self.hp_invalid_count=0
         self.current_round=None; self.rot_index=0
+        self.user_action_pending=False; self.user_action_key=None
+        self.last_key_a_state=False; self.last_key_r_state=False
         self.log("=== Сессия запущена ===")
         if self.running: self.paused=False; self.ui.status.set("Работает"); return
         self.running=True; self.paused=False
@@ -240,33 +251,25 @@ class Bot:
         """Кнопка Тест — показывает координаты областей OCR раунда и HP."""
         h=self.hwnd()
         if not h or not self.active():
-            self.log("ТЕСТ: окно игры не активно")
-            return
+            self.log("ТЕСТ: окно игры не активно"); return
         frame=self.capture(h)
         if frame is None:
-            self.log("ТЕСТ: не удалось захватить экран")
-            return
+            self.log("ТЕСТ: не удалось захватить экран"); return
         self._H,self._W=frame.shape[:2]
-        
         self.log(f"=== ДИАГНОСТИКА ОБЛАСТЕЙ OCR ===")
         self.log(f"Размер кадра: {self._W}x{self._H} пикселей")
-        
-        # Область OCR раунда
         rx1, ry1 = int(ROUND_BAND[0]*self._W), int(ROUND_BAND[1]*self._H)
         rx2, ry2 = int(ROUND_BAND[2]*self._W), int(ROUND_BAND[3]*self._H)
         self.log(f"--- Область OCR РАУНДА ---")
         self.log(f"Пиксели: x={rx1}-{rx2}, y={ry1}-{ry2}")
         self.log(f"Доли: ({ROUND_BAND[0]:.2f}, {ROUND_BAND[1]:.2f}, {ROUND_BAND[2]:.2f}, {ROUND_BAND[3]:.2f})")
-        
-        r=find_round_number(frame, self._do_ocr)
+        r=find_round_number(frame, self._do_ocr_big)
         if r is None:
             self.log(f"Результат: раунд НЕ распознан")
         else:
             self.log(f"Результат: раунд = {r}")
             self.current_round = r
             self.ui.root.after(0, self.ui.show_round, r)
-        
-        # Сырой OCR текст области раунда
         crop_round = crop_rel(frame, ROUND_BAND)
         gray = cv2.cvtColor(crop_round, cv2.COLOR_BGR2GRAY)
         _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
@@ -274,17 +277,13 @@ class Bot:
         items_round = self._do_ocr(big)
         raw_text_round = "\n".join([str(it[1]) for it in items_round if len(it)>=2])
         self.log(f"Сырой OCR (раунд): '{raw_text_round[:100]}'")
-        
-        # Область OCR HP
         hp_region = find_hp_strip(frame)
         self.log(f"--- Область OCR HP ---")
         if hp_region:
             y1,y2,x1,x2 = hp_region
             self.log(f"Пиксели: x={x1}-{x2}, y={y1}-{y2}")
-            # Вычисляем доли
             hp_rel = (x1/self._W, y1/self._H, x2/self._W, y2/self._H)
             self.log(f"Доли: ({hp_rel[0]:.3f}, {hp_rel[1]:.3f}, {hp_rel[2]:.3f}, {hp_rel[3]:.3f})")
-            
             hp_crop = frame[y1:y2, x1:x2]
             hp_txt = self._text(hp_crop)
             hp = parse_hp_from_ocr(hp_txt)
@@ -295,7 +294,6 @@ class Bot:
             self.log(f"Сырой OCR (HP): '{hp_txt[:80]}'")
         else:
             self.log(f"Результат: красная полоска HP не найдена")
-        
         self.log(f"=== КОНЕЦ ДИАГНОСТИКИ ===")
 
     def _sync(self):
@@ -333,17 +331,92 @@ class Bot:
         ctypes.windll.user32.SetCursorPos(sx,sy); time.sleep(0.05); pydirectinput.click()
 
     def _do_ocr(self,img):
+        """OCR без апскейла (для кнопок, где цветовой детект)."""
         try:
             res,_=self.engine(img); return res or []
         except Exception: return []
 
+    def _do_ocr_big(self,img):
+        """OCR с апскейлом ×2 (для мелкого текста: раунд, HP, техники)."""
+        try:
+            h, w = img.shape[:2]
+            big = cv2.resize(img, (w*2, h*2), interpolation=cv2.INTER_CUBIC)
+            res,_=self.engine(big); return res or []
+        except Exception: return []
+
     def _text(self,c):
-        return "\n".join(str(i[1]) for i in self._do_ocr(c) if len(i)>=2)
+        return "\n".join(str(i[1]) for i in self._do_ocr_big(c) if len(i)>=2)
 
     def _hash(self,f):
         try:
             g=cv2.cvtColor(cv2.resize(f,(8,8)),cv2.COLOR_BGR2GRAY); return int(g.mean()*1000)
         except Exception: return 0
+
+    # ── НОВОЕ: отслеживание ручных нажатий A и R ──────────────────────────────
+    def _check_user_keys(self):
+        """Проверяет нажатие A или R (ульт). Возвращает ключ или None."""
+        a_now = bool(win32api.GetAsyncKeyState(KEY_A) & 0x8000)
+        r_now = bool(win32api.GetAsyncKeyState(KEY_R) & 0x8000)
+        key = None
+        # Детект фронта нажатия (переход из отпущено в нажато)
+        if a_now and not self.last_key_a_state:
+            key = 'A'
+        elif r_now and not self.last_key_r_state:
+            key = 'R (ульт)'
+        self.last_key_a_state = a_now
+        self.last_key_r_state = r_now
+        return key
+
+    def _handle_user_action(self, key):
+        """Пользователь нажал A или R. Фиксируем раунд и ждём смены."""
+        self.log(f"РУЧНОЕ ДЕЙСТВИЕ: нажато {key}")
+        # Захватываем экран и читаем раунд
+        frame = self.capture(self._hwnd)
+        if frame is None:
+            self.log("Не удалось захватить экран для фиксации раунда")
+            return
+        self._H,self._W=frame.shape[:2]
+        r = find_round_number(frame, self._do_ocr_big)
+        if r is None:
+            self.log("Раунд не распознан после ручного действия — жду...")
+            return
+        self.current_round = r
+        self.ui.root.after(0, self.ui.show_round, r)
+        self.log(f"Раунд зафиксирован: {r} (после {key})")
+        # Ждём смены раунда
+        self._wait_for_round_change(key)
+
+    def _wait_for_round_change(self, source_key):
+        """Ждёт, пока раунд сменится после ручного действия."""
+        start = time.time()
+        prev = self.current_round
+        while time.time() - start < ROUND_WAIT_TIMEOUT:
+            if not self.running or self.paused:
+                return
+            frame = self.capture(self._hwnd)
+            if frame is None:
+                time.sleep(0.3); continue
+            self._H,self._W=frame.shape[:2]
+            # Проверяем Victory/Defeat
+            vr = self._check_victory_or_defeat(frame)
+            if vr == 'victory':
+                self.log(f"Во время ожидания смены раунда обнаружен Victory (после {source_key})")
+                self._enter_victory(frame)
+                return
+            if vr == 'defeat':
+                self.log("ПОРАЖЕНИЕ во время ожидания"); self.stop()
+                self.ui.root.after(0,lambda:self.ui.feed_add("Поражение")); return
+            # Проверяем раунд
+            new_r = find_round_number(frame, self._do_ocr_big)
+            if new_r is not None and new_r > prev:
+                self.current_round = new_r
+                self.ui.root.after(0, self.ui.show_round, new_r)
+                self.log(f"Раунд сменился: {prev} → {new_r} (после {source_key})")
+                return
+            time.sleep(0.3)
+        # Таймаут
+        self.log(f"Таймаут ожидания смены раунда ({ROUND_WAIT_TIMEOUT}с) после {source_key}")
+        self.ui.root.after(0, lambda: self.ui.feed_add(f"Раунд не сменился после {source_key}"))
 
     def _check_victory_or_defeat(self, frame):
         crop = crop_rel(frame, REG["rewards"])
@@ -365,6 +438,12 @@ class Bot:
             self._H,self._W=frame.shape[:2]
             ch=self._hash(frame); self.ui.ind_act.state("ok" if ch!=self.last_hash else "bad"); self.last_hash=ch
 
+            # ── НОВОЕ: проверяем ручные нажатия A/R ──
+            key = self._check_user_keys()
+            if key is not None:
+                self._handle_user_action(key)
+                continue
+
             if self.battle_ended:
                 if self._handle_victory_screen(frame): continue
                 time.sleep(0.2); continue
@@ -376,7 +455,7 @@ class Bot:
             if self.recovery: self._recovery_step(frame); continue
 
             if self.current_round is None:
-                r=find_round_number(frame, self._do_ocr)
+                r=find_round_number(frame, self._do_ocr_big)
                 if r is not None:
                     self.current_round=r
                     self.log(f"РАУНД ИНИЦИАЛИЗИРОВАН: {r}")
@@ -445,7 +524,7 @@ class Bot:
                 return ('victory',)
             if vr == 'defeat':
                 return ('defeat',)
-            new_round = find_round_number(frame, self._do_ocr)
+            new_round = find_round_number(frame, self._do_ocr_big)
             if new_round is not None and prev is not None and new_round > prev:
                 self.log(f"Раунд сменился: {prev} → {new_round}")
                 return ('round', new_round)
@@ -632,7 +711,7 @@ class Bot:
 
     def _find_and_challenge(self,frame):
         if not self.saved_enemy: self.log("Имя противника не сохранено"); return True
-        crop=crop_rel(frame,REG["list"]); items=self._do_ocr(crop)
+        crop=crop_rel(frame,REG["list"]); items=self._do_ocr_big(crop)
         skip=re.compile(r'Challenge|Drops|Tier|Health|Energy|Stamina|Realm|Suggestion|All types|All elements|Combat Log|Back|Solo|Bonus|left',re.I)
         cands=[]
         for it in items:
@@ -666,7 +745,7 @@ class Bot:
         return tech_ok(t) if t else False
 
     def _record_loot(self,frame):
-        crop=crop_rel(frame,REG["rewards"]); items=self._do_ocr(crop); loot=[]
+        crop=crop_rel(frame,REG["rewards"]); items=self._do_ocr_big(crop); loot=[]
         skip_words={"materials","mastery","victory!","again","next","return","art mastery",
                     "essence found","part manual found","equipment","consumables",
                     "hide log","battle log","foes","target","channeling","stunned","now","venom bite"}
