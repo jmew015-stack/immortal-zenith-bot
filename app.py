@@ -1,6 +1,5 @@
 """
-Immortal Zenith Bot — улучшенный OCR раунда.
-Гибридная система: шаблон + OCR (шаблон пока не подключён).
+Immortal Zenith Bot — гибридная система: UIA (прямое чтение DOM) + OCR fallback.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -9,6 +8,12 @@ from datetime import datetime
 from pathlib import Path
 import cv2, mss, numpy as np, pydirectinput, win32gui
 from rapidocr_onnxruntime import RapidOCR
+
+try:
+    import uiautomation as auto
+    HAS_UIA = True
+except ImportError:
+    HAS_UIA = False
 
 pydirectinput.PAUSE = 0.02
 
@@ -23,7 +28,6 @@ REG = {
     "list":         (0.05, 0.20, 0.95, 0.90),
     "rewards":      (0.15, 0.70, 0.15, 0.85),
 }
-# УТОЧНЁННАЯ область для "BATTLE · ROUND N"
 ROUND_BAND = (0.04, 0.06, 0.28, 0.13)
 TECH_Y = (0.60, 0.75)
 TECH_X = (0.02, 0.196)
@@ -64,37 +68,70 @@ def find_hp_strip(frame):
 def normalize_ocr(s):
     return s.upper().replace('I','1').replace('l','1').replace('O','0').replace('S','5').replace('B','8').replace('Z','2').replace('G','6').replace('T','7')
 
-def find_round_number(frame, ocr_func):
-    """Улучшенный OCR с морфологическими операциями."""
+def _search_round_in_tree(control, depth=0, max_depth=15):
+    """Рекурсивный обход UIA-дерева в поиске элемента с 'ROUND'."""
+    if depth > max_depth: return None
+    try:
+        name = control.Name or ''
+        if 'ROUND' in name.upper():
+            return name
+    except Exception:
+        pass
+    try:
+        for child in control.GetChildren():
+            result = _search_round_in_tree(child, depth+1, max_depth)
+            if result: return result
+    except Exception:
+        pass
+    return None
+
+def find_round_via_uia(hwnd):
+    """Читает раунд напрямую из DOM через UI Automation. Без OCR."""
+    if not HAS_UIA or not hwnd: return None
+    try:
+        auto.SetGlobalSearchTimeout(0.5)
+        win = auto.ControlFromHandle(hwnd)
+        if not win: return None
+        text = _search_round_in_tree(win)
+        if not text: return None
+        m = re.search(r'ROUND\s*[:·]?\s*(\d+)', text.upper())
+        if m:
+            r = int(m.group(1))
+            return r if r > 0 else None
+        return None
+    except Exception:
+        return None
+
+def find_round_number(frame, ocr_func, hwnd=None):
+    """Гибрид: UIA приоритет, OCR fallback."""
+    if hwnd:
+        r = find_round_via_uia(hwnd)
+        if r is not None:
+            return r
     crop = crop_rel(frame, ROUND_BAND)
     if crop.size == 0: return None
-    # Preprocessing
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    # Адаптивный threshold для лучшего контраста
-    thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, 
+    thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
                                     cv2.THRESH_BINARY, 11, 2)
-    # Resize ×3 для лучшего распознавания
     big = cv2.resize(thresh, (thresh.shape[1]*3, thresh.shape[0]*3), interpolation=cv2.INTER_CUBIC)
-    # Морфологические операции для улучшения текста
     kernel = np.ones((2,2), np.uint8)
     big = cv2.morphologyEx(big, cv2.MORPH_CLOSE, kernel)
-    
     items = ocr_func(big)
     if not items: return None
     for it in items:
         if len(it) < 2: continue
         raw = str(it[1]).strip()
         norm = normalize_ocr(raw)
-        # Прямой поиск
         m = re.search(r'ROUND\s*[:·]?\s*(\d+)', norm)
-        if m: return int(m.group(1))
-        # Fuzzy
+        if m:
+            r = int(m.group(1))
+            if r > 0: return r
         if difflib.SequenceMatcher(None, 'ROUND', norm).ratio() >= 0.6:
-            m2 = re.search(r'(\d+)', norm)
-            if m2: return int(m2.group(1))
-        # Альтернативный паттерн
-        m3 = re.search(r'RO[UN]{1,2}D\s*[:·]?\s*([0-9]+)', norm)
-        if m3: return int(m3.group(1))
+            m2 = re.search(r'ROUND\s*[:·]?\s*([0-9A-Za-z]+)', norm)
+            if m2:
+                ds = m2.group(1).upper()
+                if ds in ('I','L','O','1'): return 1
+                if ds.isdigit() and int(ds) > 0: return int(ds)
     return None
 
 def is_rewards_screen(text):
@@ -249,6 +286,7 @@ class Bot:
         self.log("=== Сессия остановлена ===")
 
     def test_round(self):
+        """Тест: показывает результат UIA и OCR отдельно."""
         h=self.hwnd()
         if not h or not self.active():
             self.log("ТЕСТ: окно игры не активно"); return
@@ -261,13 +299,21 @@ class Bot:
         rx1, ry1 = int(ROUND_BAND[0]*self._W), int(ROUND_BAND[1]*self._H)
         rx2, ry2 = int(ROUND_BAND[2]*self._W), int(ROUND_BAND[3]*self._H)
         self.log(f"Область раунда: x={rx1}-{rx2}, y={ry1}-{ry2}")
-        r=find_round_number(frame, self._do_ocr_big)
+        # UIA
+        r_uia = find_round_via_uia(h)
+        self.log(f"UIA-метод: {r_uia if r_uia is not None else 'не сработал'}")
+        # OCR
+        r_ocr = find_round_number(frame, self._do_ocr_big, None)
+        self.log(f"OCR-метод: {r_ocr if r_ocr is not None else 'не сработал'}")
+        # Итог
+        r = r_uia if r_uia is not None else r_ocr
         if r is None:
-            self.log(f"Раунд НЕ распознан")
+            self.log(f"Итог: раунд НЕ распознан")
         else:
-            self.log(f"Раунд = {r}")
+            self.log(f"Итог: раунд = {r}")
             self.current_round = r
             self.ui.root.after(0, self.ui.show_round, r)
+        # Сырой OCR
         crop_round = crop_rel(frame, ROUND_BAND)
         gray = cv2.cvtColor(crop_round, cv2.COLOR_BGR2GRAY)
         thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
@@ -277,6 +323,19 @@ class Bot:
         items_round = self._do_ocr(big)
         raw_text_round = "\n".join([str(it[1]) for it in items_round if len(it)>=2])
         self.log(f"Сырой OCR: '{raw_text_round[:100]}'")
+        # HP
+        hp_region = find_hp_strip(frame)
+        if hp_region:
+            y1,y2,x1,x2 = hp_region
+            hp_crop = frame[y1:y2, x1:x2]
+            hp_txt = self._text(hp_crop)
+            hp = parse_hp_from_ocr(hp_txt)
+            if hp:
+                self.log(f"HP = {fmt_num(hp[0])} / {fmt_num(hp[1])} ({hp[0]/hp[1]*100:.1f}%)")
+            else:
+                self.log(f"HP не распознан")
+        else:
+            self.log(f"Красная полоска HP не найдена")
         self.log(f"=== КОНЕЦ ===")
 
     def _sync(self):
@@ -362,7 +421,7 @@ class Bot:
             if self.recovery: self._recovery_step(frame); continue
 
             if self.current_round is None:
-                r=find_round_number(frame, self._do_ocr_big)
+                r=find_round_number(frame, self._do_ocr_big, self._hwnd)
                 if r is not None:
                     self.current_round=r
                     self.log(f"РАУНД: {r}")
@@ -430,7 +489,7 @@ class Bot:
                 return ('victory',)
             if vr == 'defeat':
                 return ('defeat',)
-            new_round = find_round_number(frame, self._do_ocr_big)
+            new_round = find_round_number(frame, self._do_ocr_big, self._hwnd)
             if new_round is not None and prev is not None and new_round > prev:
                 self.log(f"Раунд: {prev} → {new_round}")
                 return ('round', new_round)
