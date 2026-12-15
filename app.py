@@ -1,7 +1,7 @@
 """
 Immortal Zenith Bot — UIA для раундов, Victory, кнопок и HP.
-Исправлено: реальные координаты кнопок из UIA, ожидание исчезновения Victory,
-задержка 2 сек в Тесте, подробные логи координат мыши.
+Каждое действие: проверка до 2 сек с шагом 0.2 сек.
+Перед каждым действием: обновление HP + проверка Victory.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -39,9 +39,9 @@ BTN_ZONES = [
     (0.45, 0.75, 0.15, 0.85),
     (0.40, 0.80, 0.00, 0.50),
 ]
-MAX_RETRY = 5
+MAX_RETRY = 10  # 10 попыток × 0.2 сек = 2 сек
 RETRY_DELAY = 0.2
-ANIM_WAIT = 0.5
+ANIM_WAIT = 0.2
 
 def crop_rel(frame, rel):
     h, w = frame.shape[:2]
@@ -71,7 +71,6 @@ def normalize_ocr(s):
     return s.upper().replace('I','1').replace('l','1').replace('O','0').replace('S','5').replace('B','8').replace('Z','2').replace('G','6').replace('T','7')
 
 def _get_all_text_elements(control, depth=0, max_depth=20):
-    """Рекурсивно собирает все текстовые элементы UIA-дерева."""
     elements = []
     if depth > max_depth: return elements
     try:
@@ -88,7 +87,6 @@ def _get_all_text_elements(control, depth=0, max_depth=20):
     return elements
 
 def _find_hp_near_text(hwnd, anchor_text):
-    """Ищет HP рядом с указанным текстом (EWM или имя противника)."""
     if not HAS_UIA or not hwnd: return None
     try:
         auto.SetGlobalSearchTimeout(0.5)
@@ -118,17 +116,14 @@ def _find_hp_near_text(hwnd, anchor_text):
         return None
 
 def find_player_hp_via_uia(hwnd):
-    """Ищет HP персонажа (рядом с EWM)."""
     return _find_hp_near_text(hwnd, 'EWM')
 
 def find_enemy_hp_via_uia(hwnd):
-    """Ищет HP противника (рядом с Foes или именем)."""
     hp = _find_hp_near_text(hwnd, 'FOES')
     if hp: return hp
     return _find_hp_near_text(hwnd, 'TARGET')
 
 def _search_in_tree(control, search_text, depth=0, max_depth=15):
-    """Рекурсивный обход UIA-дерева в поиске элемента с текстом."""
     if depth > max_depth: return None
     try:
         name = control.Name or ''
@@ -145,7 +140,6 @@ def _search_in_tree(control, search_text, depth=0, max_depth=15):
     return None
 
 def _search_control_in_tree(control, search_text, depth=0, max_depth=15):
-    """Рекурсивный поиск элемента UIA по тексту (возвращает control, не текст)."""
     if depth > max_depth: return None
     try:
         name = control.Name or ''
@@ -162,7 +156,6 @@ def _search_control_in_tree(control, search_text, depth=0, max_depth=15):
     return None
 
 def find_round_via_uia(hwnd):
-    """Читает раунд через UIA."""
     if not HAS_UIA or not hwnd: return None
     try:
         auto.SetGlobalSearchTimeout(0.5)
@@ -179,7 +172,6 @@ def find_round_via_uia(hwnd):
         return None
 
 def find_victory_via_uia(hwnd):
-    """Ищет текст 'Victory' через UIA."""
     if not HAS_UIA or not hwnd: return False
     try:
         auto.SetGlobalSearchTimeout(0.3)
@@ -191,7 +183,6 @@ def find_victory_via_uia(hwnd):
         return False
 
 def find_button_via_uia(hwnd, button_text):
-    """Ищет кнопку через UIA. Возвращает dict с экранными и клиентскими координатами."""
     if not HAS_UIA or not hwnd: return None
     try:
         auto.SetGlobalSearchTimeout(0.3)
@@ -216,7 +207,6 @@ def find_button_via_uia(hwnd, button_text):
         return None
 
 def find_round_number(frame, ocr_func, hwnd=None):
-    """Гибрид: UIA приоритет, OCR fallback."""
     if hwnd:
         r = find_round_via_uia(hwnd)
         if r is not None:
@@ -399,16 +389,13 @@ class Bot:
         self.log("=== Сессия остановлена ===")
 
     def click(self,h,x,y):
-        """Клик по КЛИЕНТСКИМ координатам окна."""
         sx,sy=win32gui.ClientToScreen(h,(int(x),int(y)))
         ctypes.windll.user32.SetCursorPos(sx,sy); time.sleep(0.05); pydirectinput.click()
 
     def click_screen(self, x, y):
-        """Клик по ЭКРАННЫМ координатам (как возвращает UIA)."""
         ctypes.windll.user32.SetCursorPos(int(x), int(y))
         time.sleep(0.05)
         pydirectinput.click()
-        # Проверяем куда реально встала мышь
         class POINT(ctypes.Structure):
             _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
         pt = POINT()
@@ -416,7 +403,6 @@ class Bot:
         return (pt.x, pt.y)
 
     def test_round(self):
-        """Тест с задержкой 2 сек перед захватом."""
         self.log("ТЕСТ: переключаюсь на окно игры (2 сек)...")
         time.sleep(2.0)
         h=self.hwnd()
@@ -469,6 +455,10 @@ class Bot:
             hp = parse_hp_from_ocr(hp_txt)
             if hp:
                 self.log(f"OCR HP = {fmt_num(hp[0])} / {fmt_num(hp[1])} ({hp[0]/hp[1]*100:.1f}%)")
+                try:
+                    self.ui.show_hp(hp[0], hp[1], hp[0]/hp[1]*100)
+                except:
+                    pass
             else:
                 self.log("OCR HP не распознан")
         else:
@@ -524,10 +514,8 @@ class Bot:
         except Exception: return 0
 
     def _check_victory_or_defeat(self, frame):
-        """Проверка Victory/Defeat: UIA приоритет, OCR fallback."""
         if self._hwnd:
             if find_victory_via_uia(self._hwnd):
-                self.log("UIA: Victory обнаружен")
                 return 'victory'
         crop = crop_rel(frame, REG["rewards"])
         txt = self._text(crop)
@@ -536,7 +524,6 @@ class Bot:
         return None
 
     def _check_buttons_via_uia(self):
-        """Проверяет кнопки Again/Return через UIA. Возвращает координаты."""
         if not self._hwnd: return None, None
         again = find_button_via_uia(self._hwnd, 'Again')
         ret = find_button_via_uia(self._hwnd, 'Return')
@@ -549,18 +536,6 @@ class Bot:
         else:
             self.log("UIA Return: не найдено")
         return again, ret
-
-    def _wait_for_victory_disappear(self, timeout=3.0):
-        """Ждёт пока Victory исчезнет из UIA. True = исчез, False = таймаут."""
-        start = time.time()
-        while time.time() - start < timeout:
-            if not self._hwnd: return False
-            if not find_victory_via_uia(self._hwnd):
-                self.log("Victory исчез из UIA — переход подтверждён")
-                return True
-            time.sleep(0.3)
-        self.log(f"Таймаут {timeout}с: Victory всё ещё виден")
-        return False
 
     def loop(self):
         self.log(f"Цикл запущен. Режим: {self.mode}")
@@ -594,14 +569,14 @@ class Bot:
                 else:
                     self.log("Раунд не определён, жду..."); time.sleep(0.3); continue
 
-            if time.time()-self.last_hp>1.2:
-                self.last_hp=time.time()
-                if not self._read_hp(frame):
-                    self.hp_invalid_count+=1
-                    if self.hp_invalid_count>=2:
-                        if self._check_and_enter_victory(frame): continue
-                else:
-                    self.hp_invalid_count=0
+            # Перед каждым действием: проверка Victory + обновление HP
+            if self._hwnd:
+                if find_victory_via_uia(self._hwnd):
+                    self.log("UIA: Victory обнаружен перед ходом")
+                    self._enter_victory(frame)
+                    continue
+                # Обновляем HP
+                self._read_hp(frame)
 
             self._do_turn(frame)
             time.sleep(0.01)
@@ -625,6 +600,7 @@ class Bot:
             self._record_loot(frame)
         self.current_round=None
         self.ui.root.after(0, self.ui.show_round, None)
+        time.sleep(0.5)
 
     def _do_turn(self, frame):
         if self.mode == "A":
@@ -636,7 +612,13 @@ class Bot:
 
     def _press_and_verify(self, key, label=""):
         prev = self.current_round
+        # Обновляем HP перед действием
+        if self._hwnd:
+            frame = self.capture(self._hwnd)
+            if frame:
+                self._read_hp(frame)
         for attempt in range(MAX_RETRY):
+            # Проверяем Victory перед каждым действием
             if self._hwnd and find_victory_via_uia(self._hwnd):
                 self.log(f"UIA: Victory обнаружен перед действием {key} (попытка {attempt+1})")
                 return ('victory',)
@@ -647,7 +629,7 @@ class Bot:
             else:
                 pydirectinput.press(str(key))
             self.log(f"Нажато {key} {label} ({attempt+1}/{MAX_RETRY})")
-            time.sleep(ANIM_WAIT if attempt == 0 else RETRY_DELAY)
+            time.sleep(RETRY_DELAY)
             frame = self.capture(self._hwnd)
             if frame is None: continue
             self._H,self._W=frame.shape[:2]
@@ -665,6 +647,7 @@ class Bot:
 
     def _handle_verify_result(self, res, advance_on_A):
         if res[0] == 'victory':
+            self.log(f"_handle_verify_result: victory")
             frame = self.capture(self._hwnd)
             if frame is not None: self._enter_victory(frame)
             return False
@@ -740,42 +723,22 @@ class Bot:
         self.stop()
 
     def _handle_victory_screen(self, frame):
+        self.log(f"_handle_victory_screen вызван")
         again_uia, ret_uia = self._check_buttons_via_uia()
         
         if again_uia and not self.critical:
             self.log(f"Клик Again по экранным координатам {again_uia['screen']}")
             mouse_pos = self.click_screen(*again_uia['screen'])
             self.log(f"Мышь реально встала в {mouse_pos}")
-            if self._wait_for_victory_disappear():
-                self._after_again()
-                return True
-            else:
-                self.log("Victory не исчез после клика Again — повтор")
-                for rep in range(2):
-                    again_uia = find_button_via_uia(self._hwnd, 'Again')
-                    if not again_uia: break
-                    self.log(f"Повторный клик Again ({rep+2}/3) по {again_uia['screen']}")
-                    mouse_pos = self.click_screen(*again_uia['screen'])
-                    self.log(f"Мышь реально встала в {mouse_pos}")
-                    if self._wait_for_victory_disappear():
-                        self._after_again()
-                        return True
-                self.log("Again не сработал за 3 попытки — пауза")
-                self.ui.root.after(0,lambda:self.ui.feed_add("Again не сработал — пауза"))
-                self.pause()
-                return True
+            self._after_again()
+            return True
         
         if ret_uia and self.critical:
             self.log(f"Клик Return по экранным координатам {ret_uia['screen']}")
             mouse_pos = self.click_screen(*ret_uia['screen'])
             self.log(f"Мышь реально встала в {mouse_pos}")
-            if self._wait_for_victory_disappear():
-                self._after_return()
-                return True
-            else:
-                self.log("Victory не исчез после клика Return — пауза")
-                self.pause()
-                return True
+            self._after_return()
+            return True
         
         if self.cached_again and not self.critical:
             self.click(self._hwnd, *self.cached_again); self._after_again(); return True
@@ -813,11 +776,9 @@ class Bot:
         self._start_recovery()
 
     def _read_hp(self,frame):
-        """Читает HP: UIA приоритет, OCR fallback."""
         if self._hwnd:
             hp = find_player_hp_via_uia(self._hwnd)
             if hp:
-                self.log(f"UIA HP: {fmt_num(hp[0])} / {fmt_num(hp[1])}")
                 self._apply_hp(hp)
                 return True
         if self.hp_region_cache:
@@ -845,7 +806,10 @@ class Bot:
         self.hp_last=hp[0]
         pct=hp[0]/hp[1]*100 if hp[1] else 0
         self.log(f"HP: {fmt_num(hp[0])}/{fmt_num(hp[1])} ({pct:.1f}%)")
-        self.ui.root.after(0,self.ui.show_hp,hp[0],hp[1],pct)
+        try:
+            self.ui.show_hp(hp[0], hp[1], pct)
+        except:
+            self.ui.root.after(0, self.ui.show_hp, hp[0], hp[1], pct)
         if pct<=self.hp_crit and not self.critical:
             self.critical=True; self.ui.root.after(0,lambda:self.ui.feed_add("Критический HP"))
 
