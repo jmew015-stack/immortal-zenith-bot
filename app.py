@@ -1,7 +1,6 @@
 """
 Immortal Zenith Bot — UIA для раундов, Victory, кнопок и HP.
-Каждое действие: проверка до 2 сек с шагом 0.2 сек.
-Перед каждым действием: обновление HP + проверка Victory.
+Исправлено: убран дубль _read_hp, ускорен UIA-обход, добавлены try/except и логи.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -39,7 +38,7 @@ BTN_ZONES = [
     (0.45, 0.75, 0.15, 0.85),
     (0.40, 0.80, 0.00, 0.50),
 ]
-MAX_RETRY = 10  # 10 попыток × 0.2 сек = 2 сек
+MAX_RETRY = 5
 RETRY_DELAY = 0.2
 ANIM_WAIT = 0.2
 
@@ -70,7 +69,8 @@ def find_hp_strip(frame):
 def normalize_ocr(s):
     return s.upper().replace('I','1').replace('l','1').replace('O','0').replace('S','5').replace('B','8').replace('Z','2').replace('G','6').replace('T','7')
 
-def _get_all_text_elements(control, depth=0, max_depth=20):
+# ИЗМЕНЕНИЕ 2: max_depth с 20 до 10 для ускорения UIA-обхода
+def _get_all_text_elements(control, depth=0, max_depth=10):
     elements = []
     if depth > max_depth: return elements
     try:
@@ -571,12 +571,18 @@ class Bot:
 
             # Перед каждым действием: проверка Victory + обновление HP
             if self._hwnd:
-                if find_victory_via_uia(self._hwnd):
-                    self.log("UIA: Victory обнаружен перед ходом")
-                    self._enter_victory(frame)
-                    continue
+                try:
+                    if find_victory_via_uia(self._hwnd):
+                        self.log("UIA: Victory обнаружен перед ходом")
+                        self._enter_victory(frame)
+                        continue
+                except Exception as e:
+                    self.log(f"Ошибка проверки Victory: {e}")
                 # Обновляем HP
-                self._read_hp(frame)
+                try:
+                    self._read_hp(frame)
+                except Exception as e:
+                    self.log(f"Ошибка чтения HP: {e}")
 
             self._do_turn(frame)
             time.sleep(0.01)
@@ -602,47 +608,60 @@ class Bot:
         self.ui.root.after(0, self.ui.show_round, None)
         time.sleep(0.5)
 
+    # ИЗМЕНЕНИЕ 4: добавлен лог входа в _do_turn
     def _do_turn(self, frame):
-        if self.mode == "A":
-            self._turn_mode_A()
-        elif self.mode == "B":
-            self._turn_mode_B()
-        elif self.mode == "C":
-            self._turn_mode_C()
+        self.log(f"Вход в _do_turn, режим {self.mode}")
+        try:
+            if self.mode == "A":
+                self._turn_mode_A()
+            elif self.mode == "B":
+                self._turn_mode_B()
+            elif self.mode == "C":
+                self._turn_mode_C()
+        except Exception as e:
+            self.log(f"Ошибка в _do_turn: {e}")
 
+    # ИЗМЕНЕНИЕ 1: убран _read_hp из начала, добавлен try/except
+    # ИЗМЕНЕНИЕ 3: добавлен try/except
     def _press_and_verify(self, key, label=""):
         prev = self.current_round
-        # Обновляем HP перед действием
-        if self._hwnd:
-            frame = self.capture(self._hwnd)
-            if frame:
-                self._read_hp(frame)
-        for attempt in range(MAX_RETRY):
-            # Проверяем Victory перед каждым действием
-            if self._hwnd and find_victory_via_uia(self._hwnd):
-                self.log(f"UIA: Victory обнаружен перед действием {key} (попытка {attempt+1})")
-                return ('victory',)
-            if key == 'A':
-                pydirectinput.press('a')
-            elif key == 'F':
-                pydirectinput.press('f')
-            else:
-                pydirectinput.press(str(key))
-            self.log(f"Нажато {key} {label} ({attempt+1}/{MAX_RETRY})")
-            time.sleep(RETRY_DELAY)
-            frame = self.capture(self._hwnd)
-            if frame is None: continue
-            self._H,self._W=frame.shape[:2]
-            vr = self._check_victory_or_defeat(frame)
-            if vr == 'victory':
-                self.log("Обнаружен Victory")
-                return ('victory',)
-            if vr == 'defeat':
-                return ('defeat',)
-            new_round = find_round_number(frame, self._do_ocr_big, self._hwnd)
-            if new_round is not None and prev is not None and new_round > prev:
-                self.log(f"Раунд: {prev} → {new_round}")
-                return ('round', new_round)
+        try:
+            for attempt in range(MAX_RETRY):
+                # Проверяем Victory перед каждым действием
+                try:
+                    if self._hwnd and find_victory_via_uia(self._hwnd):
+                        self.log(f"UIA: Victory обнаружен перед действием {key} (попытка {attempt+1})")
+                        return ('victory',)
+                except Exception as e:
+                    self.log(f"Ошибка проверки Victory в цикле: {e}")
+                
+                try:
+                    if key == 'A':
+                        pydirectinput.press('a')
+                    elif key == 'F':
+                        pydirectinput.press('f')
+                    else:
+                        pydirectinput.press(str(key))
+                    self.log(f"Нажато {key} {label} ({attempt+1}/{MAX_RETRY})")
+                except Exception as e:
+                    self.log(f"Ошибка нажатия {key}: {e}")
+                
+                time.sleep(RETRY_DELAY)
+                frame = self.capture(self._hwnd)
+                if frame is None: continue
+                self._H,self._W=frame.shape[:2]
+                vr = self._check_victory_or_defeat(frame)
+                if vr == 'victory':
+                    self.log("Обнаружен Victory")
+                    return ('victory',)
+                if vr == 'defeat':
+                    return ('defeat',)
+                new_round = find_round_number(frame, self._do_ocr_big, self._hwnd)
+                if new_round is not None and prev is not None and new_round > prev:
+                    self.log(f"Раунд: {prev} → {new_round}")
+                    return ('round', new_round)
+        except Exception as e:
+            self.log(f"Критическая ошибка в _press_and_verify: {e}")
         return ('fail',)
 
     def _handle_verify_result(self, res, advance_on_A):
@@ -659,7 +678,9 @@ class Bot:
             return True
         return False
 
+    # ИЗМЕНЕНИЕ 4: добавлен лог входа в _turn_mode_A
     def _turn_mode_A(self):
+        self.log(f"Вход в _turn_mode_A")
         rot = [s['slot'] for s in self.slots if s['enabled']]
         if not rot:
             res = self._press_and_verify('A', '(нет способностей)')
