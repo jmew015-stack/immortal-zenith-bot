@@ -1,7 +1,7 @@
 """
 Immortal Zenith Bot — UIA для раундов, Victory, кнопок, HP и сводки наград.
 Сводка: победы, валюта, опыт оружия, эссенции по тиру, уникальные ресурсы по категориям.
-Исправлено: парсинг наград через поиск VICTORY в UIA-дереве и обход родителя.
+Исправлено: парсинг наград через склеивание UIA-элементов и разбивку по секциям.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -441,7 +441,7 @@ class Bot:
         return (pt.x, pt.y)
 
     def _parse_rewards_via_uia(self, hwnd):
-        """Парсит награды через UIA. Возвращает dict или None."""
+        """Парсит награды через UIA. Склеивает элементы и разбивает по секциям."""
         if not HAS_UIA or not hwnd:
             return None
         try:
@@ -450,7 +450,6 @@ class Bot:
             if not win:
                 return None
             
-            # Ищем элемент VICTORY через рекурсивный поиск
             victory_results = _find_text_in_tree(win, 'VICTORY')
             if not victory_results:
                 self.log("VICTORY не найден через _find_text_in_tree")
@@ -459,22 +458,34 @@ class Bot:
             victory_control, victory_text = victory_results[0]
             self.log(f"Найден VICTORY: '{victory_text}'")
             
-            # Собираем все текстовые элементы из родителя (модалка наград)
             all_text = []
             try:
                 parent = victory_control.GetParentControl()
                 if parent:
                     all_text = _get_all_text_elements(parent, depth=0, max_depth=15)
                     self.log(f"Найдено {len(all_text)} элементов в модалке наград")
-                    self.log(f"Первые 20: {all_text[:20]}")
+                    self.log(f"Все элементы: {all_text}")
             except Exception as e:
                 self.log(f"Ошибка получения родителя: {e}")
-                # Fallback: собираем всё дерево
                 all_text = _get_all_text_elements(win, depth=0, max_depth=25)
                 self.log(f"Fallback: найдено {len(all_text)} элементов")
             
             if not all_text:
                 return None
+            
+            # Склеиваем все элементы в одну строку
+            full_text = ' '.join(all_text)
+            self.log(f"Склеенный текст: '{full_text}'")
+            
+            # Находим позицию VICTORY в склеенной строке
+            victory_pos = full_text.upper().find('VICTORY')
+            if victory_pos == -1:
+                self.log("VICTORY не найден в склеенном тексте")
+                return None
+            
+            # Берём всё после VICTORY
+            rewards_text = full_text[victory_pos + len('VICTORY'):]
+            self.log(f"Текст наград: '{rewards_text}'")
             
             result = {
                 'currency': 0,
@@ -486,59 +497,45 @@ class Bot:
                 'essence': {}
             }
             
-            # Ищем индекс VICTORY в списке
-            victory_idx = None
-            for i, txt in enumerate(all_text):
-                if 'VICTORY' in txt.upper():
-                    victory_idx = i
-                    break
+            # Разбиваем по категориям
+            categories = ['MATERIALS', 'MANUALS', 'EQUIPMENT', 'CONSUMABLES', 'MASTERY']
+            sections = {}
+            current_section = 'before_categories'
+            sections[current_section] = ''
             
-            if victory_idx is None:
-                self.log("VICTORY не найден в списке all_text")
-                return None
+            upper_text = rewards_text.upper()
+            for cat in categories:
+                pos = upper_text.find(cat)
+                if pos != -1:
+                    sections[current_section] = rewards_text[:pos]
+                    current_section = cat.lower()
+                    sections[current_section] = ''
+                    rewards_text = rewards_text[pos + len(cat):]
+                    upper_text = upper_text[pos + len(cat):]
             
-            # Парсим элементы после VICTORY!
-            current_category = None
-            for i in range(victory_idx + 1, len(all_text)):
-                txt = all_text[i]
-                upper = txt.upper()
-                
-                # Проверяем заголовки категорий
-                if 'MATERIALS' in upper:
-                    current_category = 'materials'
-                    continue
-                elif 'MANUALS' in upper:
-                    current_category = 'manuals'
-                    continue
-                elif 'EQUIPMENT' in upper:
-                    current_category = 'equipment'
-                    continue
-                elif 'CONSUMABLES' in upper:
-                    current_category = 'consumables'
-                    continue
-                elif 'MASTERY' in upper:
-                    current_category = 'mastery'
-                    continue
-                
-                # Если категория не установлена — проверяем валюту и эссенции
-                if current_category is None:
-                    if '◆' in txt or '♦' in txt:
-                        m = re.search(r'[◆♦]\s*(\d+)', txt)
-                        if m:
-                            result['currency'] += int(m.group(1))
-                    em = re.search(r'\[(SSS|S\+|S|A|B|C|D)\+?\]', txt, re.I)
-                    if em:
-                        tier = em.group(1).upper()
-                        result['essence'][tier] = result['essence'].get(tier, 0) + 1
-                    continue
-                
-                # Если категория установлена — считаем строки
-                if current_category in ('materials', 'manuals', 'equipment', 'consumables'):
-                    result[current_category] += 1
-                elif current_category == 'mastery':
-                    m = re.search(r'\+\s*(\d+)\s*XP', txt, re.I)
-                    if m:
-                        result['xp'] += int(m.group(1))
+            sections[current_section] = rewards_text
+            self.log(f"Секции: {sections}")
+            
+            # Парсим секцию до категорий (валюта и эссенции)
+            before = sections.get('before_categories', '')
+            m = re.search(r'[◆♦]\s*(\d+)', before)
+            if m:
+                result['currency'] = int(m.group(1))
+            for em in re.finditer(r'\[(SSS|S\+|S|A|B|C|D)\+?\]', before, re.I):
+                tier = em.group(1).upper()
+                result['essence'][tier] = result['essence'].get(tier, 0) + 1
+            
+            # Парсим секции категорий (считаем ×)
+            for cat in ['materials', 'manuals', 'equipment', 'consumables']:
+                section = sections.get(cat, '')
+                count = section.count('×')
+                result[cat] = count
+            
+            # Парсим MASTERY (опыт)
+            mastery_section = sections.get('mastery', '')
+            m = re.search(r'\+\s*(\d+)\s*XP', mastery_section, re.I)
+            if m:
+                result['xp'] = int(m.group(1))
             
             return result
         except Exception as e:
