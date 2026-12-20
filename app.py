@@ -1,6 +1,6 @@
 """
 Immortal Zenith Bot — UIA для раундов, Victory, кнопок, HP и сводки наград.
-Сводка: победы, валюта, опыт оружия, эссенции по тиру, уникальные ресурсы по категориям.
+Исправлено: отладка парсинга наград, миграция БД.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -42,7 +42,6 @@ MAX_RETRY = 5
 RETRY_DELAY = 0.2
 ANIM_WAIT = 0.2
 
-# Порядок эссенций по убыванию редкости
 ESSENCE_ORDER = ['SSS', 'S+', 'S', 'A', 'B', 'C', 'D']
 
 def crop_rel(frame, rel):
@@ -50,10 +49,18 @@ def crop_rel(frame, rel):
     x1, y1, x2, y2 = int(rel[0]*w), int(rel[1]*h), int(rel[2]*w), int(rel[3]*h)
     return frame[max(0,y1):y2, max(0,x1):x2]
 
+# ИСПРАВЛЕНИЕ: миграция БД
 def db():
     con = sqlite3.connect(DB_PATH)
     con.execute("""CREATE TABLE IF NOT EXISTS battles(id INTEGER PRIMARY KEY AUTOINCREMENT,
         at TEXT, enemy TEXT, result TEXT, hp_min INT, hp_last INT, hp_max INT, loot TEXT)""")
+    # Проверяем наличие колонки enemy
+    try:
+        con.execute("SELECT enemy FROM battles LIMIT 1")
+    except sqlite3.OperationalError:
+        # Колонки нет — добавляем
+        con.execute("ALTER TABLE battles ADD COLUMN enemy TEXT")
+        con.commit()
     return con
 
 def find_hp_strip(frame):
@@ -404,7 +411,7 @@ class Bot:
         ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
         return (pt.x, pt.y)
 
-    # НОВАЯ ФУНКЦИЯ: парсинг наград через UIA
+    # ИСПРАВЛЕНИЕ: добавлена отладка
     def _parse_rewards_via_uia(self, hwnd):
         """Парсит награды через UIA. Возвращает dict или None."""
         if not HAS_UIA or not hwnd:
@@ -417,6 +424,9 @@ class Bot:
             all_text = _get_all_text_elements(win)
             if not all_text:
                 return None
+            
+            # ОТЛАДКА: вывод первых 30 элементов
+            self.log(f"UIA текст (первые 30): {all_text[:30]}")
             
             result = {
                 'currency': 0,
@@ -436,6 +446,7 @@ class Bot:
                     break
             
             if victory_idx is None:
+                self.log("VICTORY не найден в UIA тексте")
                 return None
             
             # Парсим элементы после VICTORY!
@@ -477,10 +488,8 @@ class Bot:
                 
                 # Если категория установлена — считаем строки
                 if current_category in ('materials', 'manuals', 'equipment', 'consumables'):
-                    # Это строка ресурса — считаем как 1 уникальный ресурс
                     result[current_category] += 1
                 elif current_category == 'mastery':
-                    # Ищем +N XP
                     m = re.search(r'\+\s*(\d+)\s*XP', txt, re.I)
                     if m:
                         result['xp'] += int(m.group(1))
@@ -526,7 +535,6 @@ class Bot:
             self.log(f"UIA HP противника: {fmt_num(enemy_hp[0])} / {fmt_num(enemy_hp[1])}")
         else:
             self.log("UIA HP противника: не найдено")
-        # Тест парсинга наград
         rewards = self._parse_rewards_via_uia(h)
         if rewards:
             self.log(f"Награды: валюта={rewards['currency']}, опыт={rewards['xp']}, "
@@ -534,7 +542,7 @@ class Bot:
                      f"eq={rewards['equipment']}, cons={rewards['consumables']}, "
                      f"essence={rewards['essence']}")
         else:
-            self.log("Награды: не распознаны (возможно, нет окна Victory)")
+            self.log("Награды: не распознаны")
         r_ocr = find_round_number(frame, self._do_ocr_big, None)
         self.log(f"OCR раунд: {r_ocr if r_ocr is not None else 'не найден'}")
         r = r_uia if r_uia is not None else r_ocr
@@ -698,7 +706,6 @@ class Bot:
             self.seen_victory=True; self.last_victory=time.time()
             self.wins+=1
             self.log(f"ПОБЕДА #{self.wins}")
-            # Парсим награды через UIA
             rewards = self._parse_rewards_via_uia(self._hwnd)
             if rewards:
                 self.cur += rewards['currency']
@@ -717,7 +724,10 @@ class Bot:
                 self.log("Награды не распознаны через UIA")
             self.ui.root.after(0,self.ui.update_wins,self.wins)
             self.ui.root.after(0,self.ui.update_summary)
-            self._record_loot(frame)
+            try:
+                self._record_loot(frame)
+            except Exception as e:
+                self.log(f"Ошибка записи лута: {e}")
         self.current_round=None
         self.ui.root.after(0, self.ui.show_round, None)
         time.sleep(0.5)
@@ -1120,7 +1130,6 @@ class App:
         self.sum["w"].configure(text=f"Победы: {b.wins}")
         self.sum["c"].configure(text=f"Валюта: {b.cur}")
         self.sum["x"].configure(text=f"⚔ Weapon: +{b.wxp} XP")
-        # Essence — только ненулевые тиры, в порядке SSS→S+→S→A→B→C→D
         essence_parts = [f"{t}×{b.ess[t]}" for t in ESSENCE_ORDER if t in b.ess and b.ess[t] > 0]
         essence_text = "  ".join(essence_parts) if essence_parts else "—"
         self.sum["e"].configure(text=f"Essence: {essence_text}")
