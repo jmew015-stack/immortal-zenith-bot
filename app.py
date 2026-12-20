@@ -1,6 +1,7 @@
 """
 Immortal Zenith Bot — UIA для раундов, Victory, кнопок, HP и сводки наград.
-Исправлено: отладка парсинга наград, миграция БД.
+Сводка: победы, валюта, опыт оружия, эссенции по тиру, уникальные ресурсы по категориям.
+Исправлено: парсинг наград через поиск VICTORY в UIA-дереве и обход родителя.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -49,18 +50,18 @@ def crop_rel(frame, rel):
     x1, y1, x2, y2 = int(rel[0]*w), int(rel[1]*h), int(rel[2]*w), int(rel[3]*h)
     return frame[max(0,y1):y2, max(0,x1):x2]
 
-# ИСПРАВЛЕНИЕ: миграция БД
 def db():
     con = sqlite3.connect(DB_PATH)
     con.execute("""CREATE TABLE IF NOT EXISTS battles(id INTEGER PRIMARY KEY AUTOINCREMENT,
         at TEXT, enemy TEXT, result TEXT, hp_min INT, hp_last INT, hp_max INT, loot TEXT)""")
-    # Проверяем наличие колонки enemy
     try:
         con.execute("SELECT enemy FROM battles LIMIT 1")
     except sqlite3.OperationalError:
-        # Колонки нет — добавляем
-        con.execute("ALTER TABLE battles ADD COLUMN enemy TEXT")
-        con.commit()
+        try:
+            con.execute("ALTER TABLE battles ADD COLUMN enemy TEXT")
+            con.commit()
+        except Exception:
+            pass
     return con
 
 def find_hp_strip(frame):
@@ -79,9 +80,11 @@ def find_hp_strip(frame):
 def normalize_ocr(s):
     return s.upper().replace('I','1').replace('l','1').replace('O','0').replace('S','5').replace('B','8').replace('Z','2').replace('G','6').replace('T','7')
 
-def _get_all_text_elements(control, depth=0, max_depth=10):
+def _get_all_text_elements(control, depth=0, max_depth=25):
+    """Рекурсивно собирает все текстовые элементы UIA-дерева."""
     elements = []
-    if depth > max_depth: return elements
+    if depth > max_depth:
+        return elements
     try:
         name = control.Name or ''
         if name.strip():
@@ -89,11 +92,37 @@ def _get_all_text_elements(control, depth=0, max_depth=10):
     except Exception:
         pass
     try:
-        for child in control.GetChildren():
-            elements.extend(_get_all_text_elements(child, depth+1, max_depth))
+        children = control.GetChildren()
+        for child in children:
+            try:
+                elements.extend(_get_all_text_elements(child, depth+1, max_depth))
+            except Exception:
+                pass
     except Exception:
         pass
     return elements
+
+def _find_text_in_tree(control, search_text, depth=0, max_depth=25):
+    """Ищет все элементы, содержащие search_text. Возвращает список (control, text)."""
+    results = []
+    if depth > max_depth:
+        return results
+    try:
+        name = control.Name or ''
+        if search_text.upper() in name.upper():
+            results.append((control, name))
+    except Exception:
+        pass
+    try:
+        children = control.GetChildren()
+        for child in children:
+            try:
+                results.extend(_find_text_in_tree(child, search_text, depth+1, max_depth))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return results
 
 def _find_hp_near_text(hwnd, anchor_text):
     if not HAS_UIA or not hwnd: return None
@@ -411,7 +440,6 @@ class Bot:
         ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
         return (pt.x, pt.y)
 
-    # ИСПРАВЛЕНИЕ: добавлена отладка
     def _parse_rewards_via_uia(self, hwnd):
         """Парсит награды через UIA. Возвращает dict или None."""
         if not HAS_UIA or not hwnd:
@@ -421,12 +449,32 @@ class Bot:
             win = auto.ControlFromHandle(hwnd)
             if not win:
                 return None
-            all_text = _get_all_text_elements(win)
-            if not all_text:
+            
+            # Ищем элемент VICTORY через рекурсивный поиск
+            victory_results = _find_text_in_tree(win, 'VICTORY')
+            if not victory_results:
+                self.log("VICTORY не найден через _find_text_in_tree")
                 return None
             
-            # ОТЛАДКА: вывод первых 30 элементов
-            self.log(f"UIA текст (первые 30): {all_text[:30]}")
+            victory_control, victory_text = victory_results[0]
+            self.log(f"Найден VICTORY: '{victory_text}'")
+            
+            # Собираем все текстовые элементы из родителя (модалка наград)
+            all_text = []
+            try:
+                parent = victory_control.GetParentControl()
+                if parent:
+                    all_text = _get_all_text_elements(parent, depth=0, max_depth=15)
+                    self.log(f"Найдено {len(all_text)} элементов в модалке наград")
+                    self.log(f"Первые 20: {all_text[:20]}")
+            except Exception as e:
+                self.log(f"Ошибка получения родителя: {e}")
+                # Fallback: собираем всё дерево
+                all_text = _get_all_text_elements(win, depth=0, max_depth=25)
+                self.log(f"Fallback: найдено {len(all_text)} элементов")
+            
+            if not all_text:
+                return None
             
             result = {
                 'currency': 0,
@@ -438,7 +486,7 @@ class Bot:
                 'essence': {}
             }
             
-            # Ищем VICTORY!
+            # Ищем индекс VICTORY в списке
             victory_idx = None
             for i, txt in enumerate(all_text):
                 if 'VICTORY' in txt.upper():
@@ -446,7 +494,7 @@ class Bot:
                     break
             
             if victory_idx is None:
-                self.log("VICTORY не найден в UIA тексте")
+                self.log("VICTORY не найден в списке all_text")
                 return None
             
             # Парсим элементы после VICTORY!
@@ -474,12 +522,10 @@ class Bot:
                 
                 # Если категория не установлена — проверяем валюту и эссенции
                 if current_category is None:
-                    # Валюта (◆ или ♦)
                     if '◆' in txt or '♦' in txt:
                         m = re.search(r'[◆♦]\s*(\d+)', txt)
                         if m:
                             result['currency'] += int(m.group(1))
-                    # Эссенции [SSS], [S+], [S], [A], [B], [C], [D]
                     em = re.search(r'\[(SSS|S\+|S|A|B|C|D)\+?\]', txt, re.I)
                     if em:
                         tier = em.group(1).upper()
