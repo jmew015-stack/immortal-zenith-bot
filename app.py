@@ -1,6 +1,6 @@
 """
-Immortal Zenith Bot — UIA для раундов, Victory, кнопок и HP.
-Исправлено: убран дубль _read_hp, ускорен UIA-обход, добавлены try/except и логи.
+Immortal Zenith Bot — UIA для раундов, Victory, кнопок, HP и сводки наград.
+Сводка: победы, валюта, опыт оружия, эссенции по тиру, уникальные ресурсы по категориям.
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -42,6 +42,9 @@ MAX_RETRY = 5
 RETRY_DELAY = 0.2
 ANIM_WAIT = 0.2
 
+# Порядок эссенций по убыванию редкости
+ESSENCE_ORDER = ['SSS', 'S+', 'S', 'A', 'B', 'C', 'D']
+
 def crop_rel(frame, rel):
     h, w = frame.shape[:2]
     x1, y1, x2, y2 = int(rel[0]*w), int(rel[1]*h), int(rel[2]*w), int(rel[3]*h)
@@ -69,7 +72,6 @@ def find_hp_strip(frame):
 def normalize_ocr(s):
     return s.upper().replace('I','1').replace('l','1').replace('O','0').replace('S','5').replace('B','8').replace('Z','2').replace('G','6').replace('T','7')
 
-# ИЗМЕНЕНИЕ 2: max_depth с 20 до 10 для ускорения UIA-обхода
 def _get_all_text_elements(control, depth=0, max_depth=10):
     elements = []
     if depth > max_depth: return elements
@@ -402,6 +404,92 @@ class Bot:
         ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
         return (pt.x, pt.y)
 
+    # НОВАЯ ФУНКЦИЯ: парсинг наград через UIA
+    def _parse_rewards_via_uia(self, hwnd):
+        """Парсит награды через UIA. Возвращает dict или None."""
+        if not HAS_UIA or not hwnd:
+            return None
+        try:
+            auto.SetGlobalSearchTimeout(0.5)
+            win = auto.ControlFromHandle(hwnd)
+            if not win:
+                return None
+            all_text = _get_all_text_elements(win)
+            if not all_text:
+                return None
+            
+            result = {
+                'currency': 0,
+                'xp': 0,
+                'materials': 0,
+                'manuals': 0,
+                'equipment': 0,
+                'consumables': 0,
+                'essence': {}
+            }
+            
+            # Ищем VICTORY!
+            victory_idx = None
+            for i, txt in enumerate(all_text):
+                if 'VICTORY' in txt.upper():
+                    victory_idx = i
+                    break
+            
+            if victory_idx is None:
+                return None
+            
+            # Парсим элементы после VICTORY!
+            current_category = None
+            for i in range(victory_idx + 1, len(all_text)):
+                txt = all_text[i]
+                upper = txt.upper()
+                
+                # Проверяем заголовки категорий
+                if 'MATERIALS' in upper:
+                    current_category = 'materials'
+                    continue
+                elif 'MANUALS' in upper:
+                    current_category = 'manuals'
+                    continue
+                elif 'EQUIPMENT' in upper:
+                    current_category = 'equipment'
+                    continue
+                elif 'CONSUMABLES' in upper:
+                    current_category = 'consumables'
+                    continue
+                elif 'MASTERY' in upper:
+                    current_category = 'mastery'
+                    continue
+                
+                # Если категория не установлена — проверяем валюту и эссенции
+                if current_category is None:
+                    # Валюта (◆ или ♦)
+                    if '◆' in txt or '♦' in txt:
+                        m = re.search(r'[◆♦]\s*(\d+)', txt)
+                        if m:
+                            result['currency'] += int(m.group(1))
+                    # Эссенции [SSS], [S+], [S], [A], [B], [C], [D]
+                    em = re.search(r'\[(SSS|S\+|S|A|B|C|D)\+?\]', txt, re.I)
+                    if em:
+                        tier = em.group(1).upper()
+                        result['essence'][tier] = result['essence'].get(tier, 0) + 1
+                    continue
+                
+                # Если категория установлена — считаем строки
+                if current_category in ('materials', 'manuals', 'equipment', 'consumables'):
+                    # Это строка ресурса — считаем как 1 уникальный ресурс
+                    result[current_category] += 1
+                elif current_category == 'mastery':
+                    # Ищем +N XP
+                    m = re.search(r'\+\s*(\d+)\s*XP', txt, re.I)
+                    if m:
+                        result['xp'] += int(m.group(1))
+            
+            return result
+        except Exception as e:
+            self.log(f"Ошибка парсинга наград: {e}")
+            return None
+
     def test_round(self):
         self.log("ТЕСТ: переключаюсь на окно игры (2 сек)...")
         time.sleep(2.0)
@@ -438,6 +526,15 @@ class Bot:
             self.log(f"UIA HP противника: {fmt_num(enemy_hp[0])} / {fmt_num(enemy_hp[1])}")
         else:
             self.log("UIA HP противника: не найдено")
+        # Тест парсинга наград
+        rewards = self._parse_rewards_via_uia(h)
+        if rewards:
+            self.log(f"Награды: валюта={rewards['currency']}, опыт={rewards['xp']}, "
+                     f"mat={rewards['materials']}, man={rewards['manuals']}, "
+                     f"eq={rewards['equipment']}, cons={rewards['consumables']}, "
+                     f"essence={rewards['essence']}")
+        else:
+            self.log("Награды: не распознаны (возможно, нет окна Victory)")
         r_ocr = find_round_number(frame, self._do_ocr_big, None)
         self.log(f"OCR раунд: {r_ocr if r_ocr is not None else 'не найден'}")
         r = r_uia if r_uia is not None else r_ocr
@@ -569,7 +666,6 @@ class Bot:
                 else:
                     self.log("Раунд не определён, жду..."); time.sleep(0.3); continue
 
-            # Перед каждым действием: проверка Victory + обновление HP
             if self._hwnd:
                 try:
                     if find_victory_via_uia(self._hwnd):
@@ -578,7 +674,6 @@ class Bot:
                         continue
                 except Exception as e:
                     self.log(f"Ошибка проверки Victory: {e}")
-                # Обновляем HP
                 try:
                     self._read_hp(frame)
                 except Exception as e:
@@ -601,14 +696,32 @@ class Bot:
         self.victory_stuck = time.time()
         if not self.seen_victory and time.time()-self.last_victory>2:
             self.seen_victory=True; self.last_victory=time.time()
-            self.wins+=1; self.ui.root.after(0,self.ui.update_wins,self.wins)
+            self.wins+=1
             self.log(f"ПОБЕДА #{self.wins}")
+            # Парсим награды через UIA
+            rewards = self._parse_rewards_via_uia(self._hwnd)
+            if rewards:
+                self.cur += rewards['currency']
+                self.wxp += rewards['xp']
+                self.mat += rewards['materials']
+                self.man += rewards['manuals']
+                self.equip += rewards['equipment']
+                self.cons += rewards['consumables']
+                for tier, count in rewards['essence'].items():
+                    self.ess[tier] = self.ess.get(tier, 0) + count
+                self.log(f"Награды: валюта+{rewards['currency']}, опыт+{rewards['xp']}, "
+                         f"mat+{rewards['materials']}, man+{rewards['manuals']}, "
+                         f"eq+{rewards['equipment']}, cons+{rewards['consumables']}, "
+                         f"essence={rewards['essence']}")
+            else:
+                self.log("Награды не распознаны через UIA")
+            self.ui.root.after(0,self.ui.update_wins,self.wins)
+            self.ui.root.after(0,self.ui.update_summary)
             self._record_loot(frame)
         self.current_round=None
         self.ui.root.after(0, self.ui.show_round, None)
         time.sleep(0.5)
 
-    # ИЗМЕНЕНИЕ 4: добавлен лог входа в _do_turn
     def _do_turn(self, frame):
         self.log(f"Вход в _do_turn, режим {self.mode}")
         try:
@@ -621,13 +734,10 @@ class Bot:
         except Exception as e:
             self.log(f"Ошибка в _do_turn: {e}")
 
-    # ИЗМЕНЕНИЕ 1: убран _read_hp из начала, добавлен try/except
-    # ИЗМЕНЕНИЕ 3: добавлен try/except
     def _press_and_verify(self, key, label=""):
         prev = self.current_round
         try:
             for attempt in range(MAX_RETRY):
-                # Проверяем Victory перед каждым действием
                 try:
                     if self._hwnd and find_victory_via_uia(self._hwnd):
                         self.log(f"UIA: Victory обнаружен перед действием {key} (попытка {attempt+1})")
@@ -678,7 +788,6 @@ class Bot:
             return True
         return False
 
-    # ИЗМЕНЕНИЕ 4: добавлен лог входа в _turn_mode_A
     def _turn_mode_A(self):
         self.log(f"Вход в _turn_mode_A")
         rot = [s['slot'] for s in self.slots if s['enabled']]
@@ -912,7 +1021,6 @@ class Bot:
         con=db(); con.execute("INSERT INTO battles(at,enemy,result,hp_min,hp_last,hp_max,loot) VALUES(?,?,?,?,?,?,?)",
             (datetime.now().isoformat(),self.saved_enemy or "?","victory",int(self.hp_min),int(self.hp_last),int(self.hp_max),"\n".join(loot)))
         con.commit(); con.close()
-        self.ui.root.after(0,self.ui.update_summary)
 
 class App:
     def __init__(self,root):
@@ -965,8 +1073,8 @@ class App:
         ttk.Spinbox(inf,from_=50,to=5000,textvariable=self.interval,width=8,command=self.bot._sync).pack(side="left",padx=6)
         sf=ttk.LabelFrame(L,text="Сводка сессии",padding=6); sf.pack(fill="x",pady=4)
         self.sum={}
-        for k,d in [("w","Победы: 0"),("c","Валюта: 0"),("x","Spear: +0 XP"),("e","Essence: —"),
-                    ("m","Manuals 0"),("ma","Materials 0"),("eq","Equipment 0"),("co","Consumables 0")]:
+        for k,d in [("w","Победы: 0"),("c","Валюта: 0"),("x","⚔ Weapon: +0 XP"),("e","Essence: —"),
+                    ("m","Materials: 0"),("ma","Manuals: 0"),("eq","Equipment: 0"),("co","Consumables: 0")]:
             lb=tk.Label(sf,text=d,fg="#cdd6f4",bg="#1e1e2e",anchor="w"); lb.pack(fill="x"); self.sum[k]=lb
         tf=ttk.LabelFrame(R,text="Слоты техник",padding=6); tf.pack(fill="x",pady=4)
         self.t_en={}; self.t_ch={}; self.t_menu={}
@@ -1006,16 +1114,21 @@ class App:
     def _upd_prog(self):
         t=self.limit_ent.get() if self.limit_var.get() else "∞"
         self.prog.configure(text=f"Прогресс: {self.wins.get()}/{t}")
+    
     def update_summary(self):
         b=self.bot
         self.sum["w"].configure(text=f"Победы: {b.wins}")
         self.sum["c"].configure(text=f"Валюта: {b.cur}")
-        self.sum["x"].configure(text=f"Spear: +{b.wxp} XP")
-        self.sum["e"].configure(text="Essence: "+"  ".join(f"{k}×{v}" for k,v in b.ess.items()) if b.ess else "Essence: —")
-        self.sum["m"].configure(text=f"Manuals {b.man}")
-        self.sum["ma"].configure(text=f"Materials {b.mat}")
-        self.sum["eq"].configure(text=f"Equipment {b.equip}")
-        self.sum["co"].configure(text=f"Consumables {b.cons}")
+        self.sum["x"].configure(text=f"⚔ Weapon: +{b.wxp} XP")
+        # Essence — только ненулевые тиры, в порядке SSS→S+→S→A→B→C→D
+        essence_parts = [f"{t}×{b.ess[t]}" for t in ESSENCE_ORDER if t in b.ess and b.ess[t] > 0]
+        essence_text = "  ".join(essence_parts) if essence_parts else "—"
+        self.sum["e"].configure(text=f"Essence: {essence_text}")
+        self.sum["m"].configure(text=f"Materials: {b.mat}")
+        self.sum["ma"].configure(text=f"Manuals: {b.man}")
+        self.sum["eq"].configure(text=f"Equipment: {b.equip}")
+        self.sum["co"].configure(text=f"Consumables: {b.cons}")
+    
     def feed_add(self,t):
         self.feed.configure(state="normal"); self.feed.insert("end",f"{t}\n"); self.feed.see("end"); self.feed.configure(state="disabled")
     def feed_add_debug(self,t):
