@@ -1,6 +1,8 @@
 """
 Immortal Zenith Bot — UIA для раундов, Victory, кнопок, HP и сводки наград.
-Парсер наград работает со списком UIA-элементов (не склеивает).
+Ротация A: последовательная с откатом к A.
+Ротация B: последовательная с пропуском недоступных способностей.
+Ротация C: приоритет (всегда первая).
 """
 import csv, ctypes, difflib, os, re, sqlite3, threading, time
 import tkinter as tk
@@ -54,17 +56,14 @@ def db():
     con = sqlite3.connect(DB_PATH)
     con.execute("""CREATE TABLE IF NOT EXISTS battles(id INTEGER PRIMARY KEY AUTOINCREMENT,
         at TEXT, enemy TEXT, result TEXT, hp_min INT, hp_last INT, hp_max INT, loot TEXT)""")
-    # Миграции: добавляем недостающие колонки
-    for col, typ in [('enemy', 'TEXT'), ('result', 'TEXT'), ('hp_min', 'INT'),
-                     ('hp_last', 'INT'), ('hp_max', 'INT'), ('loot', 'TEXT')]:
+    try:
+        con.execute("SELECT enemy FROM battles LIMIT 1")
+    except sqlite3.OperationalError:
         try:
-            con.execute(f"SELECT {col} FROM battles LIMIT 1")
-        except sqlite3.OperationalError:
-            try:
-                con.execute(f"ALTER TABLE battles ADD COLUMN {col} {typ}")
-                con.commit()
-            except Exception:
-                pass
+            con.execute("ALTER TABLE battles ADD COLUMN enemy TEXT")
+            con.commit()
+        except Exception:
+            pass
     return con
 
 def find_hp_strip(frame):
@@ -441,9 +440,7 @@ class Bot:
         ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
         return (pt.x, pt.y)
 
-    # НОВЫЙ ПАРСЕР: работает со списком элементов
     def _parse_rewards_via_uia(self, hwnd):
-        """Парсит награды через UIA, работая со списком элементов."""
         if not HAS_UIA or not hwnd:
             return None
         try:
@@ -451,13 +448,10 @@ class Bot:
             win = auto.ControlFromHandle(hwnd)
             if not win:
                 return None
-            
             victory_results = _find_text_in_tree(win, 'VICTORY')
             if not victory_results:
                 return None
-            
             victory_control, victory_text = victory_results[0]
-            
             all_text = []
             try:
                 parent = victory_control.GetParentControl()
@@ -465,122 +459,84 @@ class Bot:
                     all_text = _get_all_text_elements(parent, depth=0, max_depth=15)
             except Exception:
                 all_text = _get_all_text_elements(win, depth=0, max_depth=25)
-            
             if not all_text:
                 return None
-            
             self.log(f"Все элементы ({len(all_text)}): {all_text}")
-            
-            # Находим первый VICTORY
             victory_idx = None
             for i, txt in enumerate(all_text):
                 if 'VICTORY' in txt.upper():
                     victory_idx = i
                     break
-            
             if victory_idx is None:
                 return None
-            
             result = {
                 'currency': 0, 'xp': 0,
                 'materials': 0, 'manuals': 0, 'equipment': 0, 'consumables': 0,
                 'essence': {}
             }
-            
             CATEGORIES = {
                 'MATERIALS': 'materials',
                 'MANUALS': 'manuals',
                 'EQUIPMENT': 'equipment',
                 'CONSUMABLES': 'consumables',
             }
-            
             current_category = None
             i = victory_idx + 1
-            
             while i < len(all_text):
                 txt = all_text[i].strip()
                 upper = txt.upper()
-                
-                # Конец наград — кнопки
                 if 'AGAIN' in upper or 'RETURN' in upper:
                     break
-                
-                # Пропускаем дубликаты Victory
                 if 'VICTORY' in upper:
                     i += 1
                     continue
-                
-                # Проверяем категории (точный матч)
                 if upper in CATEGORIES:
                     current_category = CATEGORIES[upper]
                     i += 1
                     continue
-                
-                # ART MASTERY — артефакты (игнорируем)
                 if 'ART' in upper and 'MASTERY' in upper:
                     current_category = 'art_mastery'
                     i += 1
                     continue
-                
-                # MASTERY — опыт оружия
                 if upper == 'MASTERY' or upper == 'MASTERY!':
                     current_category = 'mastery'
                     i += 1
                     continue
-                
-                # ESSENCE FOUND — секция эссенций
                 if 'ESSENCE' in upper and 'FOUND' in upper:
                     current_category = 'essence'
                     i += 1
                     continue
-                
-                # Обработка элементов по категории
                 if current_category is None:
-                    # До категорий — ищем валюту
                     if '◆' in txt or '♦' in txt:
                         if i + 1 < len(all_text):
                             next_txt = all_text[i+1].strip()
                             m = re.search(r'(\d+)', next_txt)
                             if m:
                                 result['currency'] += int(m.group(1))
-                    # Эссенции без заголовка
                     if upper in ESSENCE_TIERS:
                         result['essence'][upper] = result['essence'].get(upper, 0) + 1
-                
                 elif current_category in ('materials', 'manuals', 'equipment', 'consumables'):
-                    # Каждый непустой элемент — один ресурс
                     if txt and not txt.startswith('⚔') and len(txt) > 1:
                         result[current_category] += 1
-                
                 elif current_category == 'mastery':
-                    # Ищем XP: элемент содержит "XP" или рядом есть число
                     if 'XP' in upper:
-                        # Ищем число в предыдущих 3 элементах
                         for j in range(max(victory_idx+1, i-3), i):
                             m = re.search(r'(\d+)', all_text[j])
                             if m:
                                 result['xp'] += int(m.group(1))
                                 break
-                    # Альтернатива: элемент типа "+ 180"
                     m2 = re.search(r'\+\s*(\d+)', txt)
                     if m2:
                         if i + 1 < len(all_text) and 'XP' in all_text[i+1].upper():
                             result['xp'] += int(m2.group(1))
-                
                 elif current_category == 'essence':
-                    # Элемент — буква тира
                     if upper in ESSENCE_TIERS:
                         result['essence'][upper] = result['essence'].get(upper, 0) + 1
-                
-                # art_mastery — игнорируем
-                
                 i += 1
-            
             self.log(f"Награды: валюта={result['currency']}, опыт={result['xp']}, "
                      f"mat={result['materials']}, man={result['manuals']}, "
                      f"eq={result['equipment']}, cons={result['consumables']}, "
                      f"essence={result['essence']}")
-            
             return result
         except Exception as e:
             self.log(f"Ошибка парсинга наград: {e}")
@@ -732,6 +688,7 @@ class Bot:
     def loop(self):
         self.log(f"Цикл запущен. Режим: {self.mode}")
         while self.running:
+            if not self.running: break
             if self.paused: time.sleep(0.15); continue
             h=self.hwnd()
             if not h or not self.active():
@@ -835,13 +792,15 @@ class Bot:
         prev = self.current_round
         try:
             for attempt in range(MAX_RETRY):
+                if not self.running:
+                    self.log(f"Stop нажат, прерываем {key}")
+                    return ('fail',)
                 try:
                     if self._hwnd and find_victory_via_uia(self._hwnd):
                         self.log(f"UIA: Victory обнаружен перед действием {key} (попытка {attempt+1})")
                         return ('victory',)
                 except Exception as e:
                     self.log(f"Ошибка проверки Victory в цикле: {e}")
-                
                 try:
                     if key == 'A':
                         pydirectinput.press('a')
@@ -852,7 +811,6 @@ class Bot:
                     self.log(f"Нажато {key} {label} ({attempt+1}/{MAX_RETRY})")
                 except Exception as e:
                     self.log(f"Ошибка нажатия {key}: {e}")
-                
                 time.sleep(RETRY_DELAY)
                 frame = self.capture(self._hwnd)
                 if frame is None: continue
@@ -912,23 +870,46 @@ class Bot:
         self.stop()
 
     def _turn_mode_B(self):
+        """Ротация B: последовательная с пропуском недоступных."""
+        self.log(f"Вход в _turn_mode_B")
         rot = [s['slot'] for s in self.slots if s['enabled']]
         if not rot:
             res = self._press_and_verify('A', '(нет способностей)')
-            if self._handle_verify_result(res, True): return
+            if self._handle_verify_result(res, False): return
+            self.log("A не сработало — СТОП")
             self.stop(); return
-        slot = rot[self.rot_index % len(rot)]
-        res = self._press_and_verify(slot, f'(слот {slot})')
-        if res[0] in ('victory','defeat'):
-            self._handle_verify_result(res, False); return
-        if res[0] == 'round':
-            self._handle_verify_result(res, False); self.rot_index += 1; return
-        resA = self._press_and_verify('A', '(заполнитель)')
-        if resA[0] in ('victory','defeat'):
-            self._handle_verify_result(resA, False); return
-        if resA[0] == 'round':
-            self._handle_verify_result(resA, False); self.rot_index += 1; return
-        self.stop()
+        
+        start_index = self.rot_index % len(rot)
+        current_index = start_index
+        success = False
+        
+        for i in range(len(rot)):
+            if not self.running: return
+            slot = rot[current_index]
+            self.log(f"Пробуем способность {slot} (позиция {current_index})")
+            res = self._press_and_verify(slot, f'(слот {slot})')
+            if res[0] in ('victory','defeat'):
+                self._handle_verify_result(res, False); return
+            if res[0] == 'round':
+                self._handle_verify_result(res, False)
+                self.rot_index = (current_index + 1) % len(rot)
+                self.log(f"Способность {slot} сработала → следующая: {rot[self.rot_index]}")
+                success = True
+                break
+            current_index = (current_index + 1) % len(rot)
+        
+        if not success:
+            self.log("Все способности недоступны → A")
+            resA = self._press_and_verify('A', '(заполнитель)')
+            if resA[0] in ('victory','defeat'):
+                self._handle_verify_result(resA, False); return
+            if resA[0] == 'round':
+                self._handle_verify_result(resA, False)
+                self.rot_index = 0
+                self.log("A сработало → начинаем ротацию сначала")
+                return
+            self.log("Ни одна способность и A не сработали — СТОП")
+            self.stop()
 
     def _turn_mode_C(self):
         rot = [s['slot'] for s in self.slots if s['enabled']]
@@ -950,23 +931,22 @@ class Bot:
         self.stop()
 
     def _handle_victory_screen(self, frame):
+        if not self.running:
+            return False
         self.log(f"_handle_victory_screen вызван")
         again_uia, ret_uia = self._check_buttons_via_uia()
-        
         if again_uia and not self.critical:
             self.log(f"Клик Again по экранным координатам {again_uia['screen']}")
             mouse_pos = self.click_screen(*again_uia['screen'])
             self.log(f"Мышь реально встала в {mouse_pos}")
             self._after_again()
             return True
-        
         if ret_uia and self.critical:
             self.log(f"Клик Return по экранным координатам {ret_uia['screen']}")
             mouse_pos = self.click_screen(*ret_uia['screen'])
             self.log(f"Мышь реально встала в {mouse_pos}")
             self._after_return()
             return True
-        
         if self.cached_again and not self.critical:
             self.click(self._hwnd, *self.cached_again); self._after_again(); return True
         if self.cached_return and self.critical:
@@ -1161,7 +1141,7 @@ class App:
         self.rot=tk.StringVar(value="A")
         for mid,lab,tip in [
             ("A","A — Последовательная (с откатом к A)",""),
-            ("B","B — Последовательная",""),
+            ("B","B — Последовательная (пропуск недоступных)",""),
             ("C","C — Приоритет","")]:
             row=ttk.Frame(rf); row.pack(fill="x",pady=1)
             ttk.Radiobutton(row,text=lab,variable=self.rot,value=mid,command=self.bot._sync).pack(side="left")
